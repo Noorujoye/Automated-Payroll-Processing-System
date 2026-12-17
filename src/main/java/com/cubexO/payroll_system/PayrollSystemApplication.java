@@ -7,6 +7,7 @@ import org.springframework.scheduling.annotation.EnableAsync;
 
 @Slf4j
 @SpringBootApplication
+@EnableAsync
 public class PayrollSystemApplication {
 
 	public static void main(String[] args) {

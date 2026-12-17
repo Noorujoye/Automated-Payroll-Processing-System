@@ -1,6 +1,7 @@
 package com.cubexO.payroll_system.entity;
 
 import jakarta.persistence.*;
+import jakarta.validation.constraints.PositiveOrZero;
 import lombok.*;
 
 import java.time.LocalDateTime;
@@ -32,9 +33,17 @@ public class PayrollJob {
     @Builder.Default
     private JobStatus jobStatus = JobStatus.QUEUED;
 
-    private int totalRows;
+    @Column(name = "total_rows", nullable = false)
+    @PositiveOrZero
+    private int totalRows; // will know it after reading whole file
+
+    @PositiveOrZero
     private int processedRows;
+
+    @PositiveOrZero
     private int successCount;
+
+    @PositiveOrZero
     private int failedCount;
 
     @Column(length = 1000)
@@ -43,6 +52,10 @@ public class PayrollJob {
     @Builder.Default
     private LocalDateTime createdAt = LocalDateTime.now();
 
+    @Column(nullable = true)
+    private LocalDateTime startedAt; //set when job is set to processing state
+
+    @Column(nullable = true)
     private LocalDateTime completedAt;
 
     public enum JobStatus {

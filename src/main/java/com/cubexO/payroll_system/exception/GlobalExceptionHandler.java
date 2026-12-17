@@ -49,4 +49,15 @@ public class GlobalExceptionHandler extends RuntimeException {
         return ResponseEntity.status(413)
                 .body(ApiResponse.error("Uploaded file exceeds maximum allowed size."));
     }
+
+    @ExceptionHandler(JobNotFoundException.class)
+    public ResponseEntity<ApiResponse<Void>>  handleJobNotFound(JobNotFoundException ex) {
+        return ResponseEntity.status(HttpStatus.NOT_FOUND).body(ApiResponse.error(ex.getMessage()));
+    }
+
+    @ExceptionHandler(DownloadNotReadyException.class)
+    public ResponseEntity<ApiResponse<Void>> handleDownloadNotReady(DownloadNotReadyException ex) {
+        return ResponseEntity.status(HttpStatus.CONFLICT)
+                .body(ApiResponse.error(ex.getMessage()));
+    }
 }
