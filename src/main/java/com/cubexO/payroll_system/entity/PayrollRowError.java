@@ -3,10 +3,14 @@ package com.cubexO.payroll_system.entity;
 import jakarta.persistence.*;
 import lombok.*;
 
+import java.time.LocalDateTime;
 import java.util.UUID;
 
 @Entity
-@Table(name = "payroll_row_errors")
+@Table(name = "payroll_row_errors",
+        uniqueConstraints = @UniqueConstraint(name = "uk_payroll_row_errors_job_row",
+        columnNames = {"job_id", "row_number"})
+)
 @Getter
 @Setter
 @Builder
@@ -18,16 +22,31 @@ public class PayrollRowError {
     @GeneratedValue(strategy = GenerationType.IDENTITY)
     private Long id;
 
-    @Column(nullable = false)
+    @Column(name = "job_id", nullable = false)
     private UUID jobId;
 
+    @Column(name = "row_number", nullable = false)
     private int rowNumber;
 
+    @Column(name = "employee_id", nullable = true, length = 64)
     private String employeeId;
 
-    @Column(nullable = false, length = 500)
+    @Column(name = "error_code", length = 50)
+    private String errorCode;
+
+    @Column(name = "error_message", nullable = false, length = 500)
     private String errorMessage;
 
-    @Column()
+    @Column(name = "row_raw_data", length = 2000)
     private String rawRowData;
+
+    @Column(name = "created_at", nullable = false, updatable = false)
+    private LocalDateTime createdAt; //error's saved time
+
+    @PrePersist
+    void setCreatedAt() {
+        if (createdAt == null) {
+            createdAt = LocalDateTime.now();
+        }
+    }
 }

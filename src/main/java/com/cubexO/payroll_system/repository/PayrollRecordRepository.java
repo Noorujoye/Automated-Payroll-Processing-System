@@ -1,12 +1,56 @@
 package com.cubexO.payroll_system.repository;
 
+import com.cubexO.payroll_system.dto.PayrollRecordDownloadRow;
 import com.cubexO.payroll_system.entity.PayrollRecord;
+import org.springframework.data.domain.Page;
+import org.springframework.data.domain.Pageable;
 import org.springframework.data.jpa.repository.JpaRepository;
-import org.springframework.stereotype.Repository;
 
-import java.time.YearMonth;
+import org.springframework.data.jpa.repository.Query;
+import org.springframework.data.repository.query.Param;
+import org.springframework.stereotype.Repository;
+import org.springframework.transaction.annotation.Transactional;
+import org.springframework.web.servlet.mvc.method.annotation.StreamingResponseBody;
+
+import java.util.Collection;
+import java.util.List;
+import java.util.Set;
+import java.util.UUID;
 
 @Repository
 public interface PayrollRecordRepository extends JpaRepository<PayrollRecord, Long> {
+
     boolean existsByEmployeeIdAndPayrollMonth(String employeeId, String  payrollMonth);
+
+    @Query("SELECT r.employeeId FROM PayrollRecord r WHERE r.payrollMonth = :payrollMonth AND r.employeeId IN :employeeIds")
+    Set<String> findExistingEmployeeIds(@Param("payrollMonth") String payrollMonth,
+                                        @Param("employeeIds") Collection<String> employeeIds);
+
+    // For GET /v1/payroll/jobs/{job_id}/results (paginated)
+    Page<PayrollRecord> findByJobIdOrderByIdAsc(UUID jobId, Pageable pageable);
+
+    // For GET /v1/payroll/jobs/{job_id}/download
+    @Query("""
+            select new com.cubexO.payroll_system.dto.PayrollRecordDownloadRow(
+                    r.id,
+                    r.employeeId,
+                    r.employeeName,
+                    r.payrollMonth,
+                    r.monthlySalary,
+                    r.workingDays,
+                    r.presentDays,
+                    r.bonus,
+                    r.netSalary
+                )
+                from PayrollRecord r
+                where r.jobId = :jobId
+                  and r.id > :lastId
+                order by r.id asc
+        """)
+    @Transactional(readOnly = true)
+    List<PayrollRecordDownloadRow> findDownloadBatch(
+            @Param("jobId") UUID jobId,
+            @Param("lastId") Long lastId,
+            Pageable pageable
+    );
 }
