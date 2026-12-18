@@ -68,4 +68,9 @@ public interface PayrollRecordRepository extends JpaRepository<PayrollRecord, Lo
     WHERE r.jobId = :jobId
 """)
     PayrollJobSummaryResponse calculateJobSummary(@Param("jobId") UUID jobId);
+
+    @Query("SELECT r.employeeId FROM PayrollRecord r WHERE r.jobId = :jobId AND r.employeeId IN :employeeIds")
+    Set<String> findEmployeeIdsAlreadySavedForJob(@Param("jobId") UUID jobId,
+                                                  @Param("employeeIds") Collection<String> employeeIds);
+
 }

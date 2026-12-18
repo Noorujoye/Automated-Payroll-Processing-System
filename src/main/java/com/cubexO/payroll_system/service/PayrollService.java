@@ -328,10 +328,14 @@ public class PayrollService {
         errorRepository.deleteByJobId(jobId);
 
         job.setJobStatus(PayrollJob.JobStatus.QUEUED);
+        job.setProcessedRows(0);
+        job.setSuccessCount(0);
+        job.setFailedCount(0);
         job.setErrorSummary("Retry queued...");
         job.setStartedAt(null);
         job.setCompletedAt(null);
         jobRepository.save(job);
+
 
         YearMonth month = YearMonth.parse(job.getPayrollMonth());
 

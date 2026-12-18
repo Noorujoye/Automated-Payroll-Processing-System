@@ -122,48 +122,66 @@ public class PayrollWorkerService {
         int batchFailed = 0;
 
         if (!candidateBatch.isEmpty()) {
-            Map<String, List<RowCandidate>> byMonth = candidateBatch.stream()
-                    .collect(Collectors.groupingBy(c -> c.record().getPayrollMonth()));
-            List<RowCandidate> toInsert = new ArrayList<>(candidateBatch.size());
+            // 1. Check which employees were ALREADY saved by THIS job before a crash/retry
+            List<String> allBatchEmpIds = candidateBatch.stream()
+                    .map(c -> c.record().getEmployeeId())
+                    .toList();
+            Set<String> alreadySavedInThisJob = recordRepository.findEmployeeIdsAlreadySavedForJob(jobId, allBatchEmpIds);
 
-            for (var entry : byMonth.entrySet()) {
-                String month = entry.getKey();
-                List<String> empIds = entry.getValue().stream()
-                        .map(c -> c.record.getEmployeeId())
-                        .toList();
-
-                Set<String> alreadyInDb = recordRepository.findExistingEmployeeIds(month, empIds);
-
-                for (RowCandidate candidate : entry.getValue()) {
-                    PayrollRecord record = candidate.record();
-
-                    if (alreadyInDb.contains(record.getEmployeeId())) {
-                        batchFailed++;
-                        errorBatch.add(buildRowError(jobId, candidate.rowNumber(), record.getEmployeeId(),
-                                candidate.rawLine(),
-                                "Duplicate payroll record for employee " + record.getEmployeeId() + " in " + month));
-                    } else {
-                        toInsert.add(candidate);
-                    }
+            List<RowCandidate> remainingCandidates = new ArrayList<>(candidateBatch.size());
+            for (RowCandidate candidate : candidateBatch) {
+                if (alreadySavedInThisJob.contains(candidate.record().getEmployeeId())) {
+                    // Already persisted in a prior attempt of this same job -> count as success, skip re-insert!
+                    batchSuccess++;
+                } else {
+                    remainingCandidates.add(candidate);
                 }
             }
 
-            if (!toInsert.isEmpty()) {
-                try {
-                    List<PayrollRecord> records = toInsert.stream().map(RowCandidate::record).toList();
-                    transactionTemplate.executeWithoutResult(status -> recordRepository.saveAll(records));
-                    batchSuccess += records.size();
-                } catch (DataIntegrityViolationException batchEx) {
-                    // Fallback: isolate the exact failing row if a concurrent job inserted a duplicate mid-batch
-                    for (RowCandidate candidate : toInsert) {
-                        try {
-                            transactionTemplate.executeWithoutResult(status -> recordRepository.save(candidate.record()));
-                            batchSuccess++;
-                        } catch (DataIntegrityViolationException rowEx) {
+            // 2. For remaining rows, check if ANOTHER job already paid this employee for the same month
+            if (!remainingCandidates.isEmpty()) {
+                Map<String, List<RowCandidate>> byMonth = remainingCandidates.stream()
+                        .collect(Collectors.groupingBy(c -> c.record().getPayrollMonth()));
+                List<RowCandidate> toInsert = new ArrayList<>(remainingCandidates.size());
+
+                for (var entry : byMonth.entrySet()) {
+                    String month = entry.getKey();
+                    List<String> empIds = entry.getValue().stream()
+                            .map(c -> c.record().getEmployeeId())
+                            .toList();
+
+                    Set<String> alreadyInDb = recordRepository.findExistingEmployeeIds(month, empIds);
+
+                    for (RowCandidate candidate : entry.getValue()) {
+                        PayrollRecord record = candidate.record();
+
+                        if (alreadyInDb.contains(record.getEmployeeId())) {
                             batchFailed++;
-                            errorBatch.add(buildRowError(jobId, candidate.rowNumber(),
-                                    candidate.record().getEmployeeId(), candidate.rawLine(),
-                                    "Duplicate or constraint violation: " + rowEx.getMostSpecificCause().getMessage()));
+                            errorBatch.add(buildRowError(jobId, candidate.rowNumber(), record.getEmployeeId(),
+                                    candidate.rawLine(),
+                                    "Duplicate payroll record for employee " + record.getEmployeeId() + " in " + month));
+                        } else {
+                            toInsert.add(candidate);
+                        }
+                    }
+                }
+
+                if (!toInsert.isEmpty()) {
+                    try {
+                        List<PayrollRecord> records = toInsert.stream().map(RowCandidate::record).toList();
+                        transactionTemplate.executeWithoutResult(status -> recordRepository.saveAll(records));
+                        batchSuccess += records.size();
+                    } catch (DataIntegrityViolationException batchEx) {
+                        for (RowCandidate candidate : toInsert) {
+                            try {
+                                transactionTemplate.executeWithoutResult(status -> recordRepository.save(candidate.record()));
+                                batchSuccess++;
+                            } catch (DataIntegrityViolationException rowEx) {
+                                batchFailed++;
+                                errorBatch.add(buildRowError(jobId, candidate.rowNumber(),
+                                        candidate.record().getEmployeeId(), candidate.rawLine(),
+                                        "Duplicate or constraint violation: " + rowEx.getMostSpecificCause().getMessage()));
+                            }
                         }
                     }
                 }
