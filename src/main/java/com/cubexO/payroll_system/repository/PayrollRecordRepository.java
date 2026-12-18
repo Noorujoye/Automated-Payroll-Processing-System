@@ -1,5 +1,6 @@
 package com.cubexO.payroll_system.repository;
 
+import com.cubexO.payroll_system.dto.PayrollJobSummaryResponse;
 import com.cubexO.payroll_system.dto.PayrollRecordDownloadRow;
 import com.cubexO.payroll_system.entity.PayrollRecord;
 import org.springframework.data.domain.Page;
@@ -53,4 +54,18 @@ public interface PayrollRecordRepository extends JpaRepository<PayrollRecord, Lo
             @Param("lastId") Long lastId,
             Pageable pageable
     );
+
+    @Query("""
+    SELECT new com.cubexO.payroll_system.dto.PayrollJobSummaryResponse(
+        :jobId,
+        COUNT(r),
+        SUM(r.monthlySalary),
+        SUM(r.bonus),
+        SUM(r.netSalary),
+        AVG(r.netSalary)
+    )
+    FROM PayrollRecord r
+    WHERE r.jobId = :jobId
+""")
+    PayrollJobSummaryResponse calculateJobSummary(@Param("jobId") UUID jobId);
 }

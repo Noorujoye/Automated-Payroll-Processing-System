@@ -5,7 +5,9 @@ import com.fasterxml.jackson.annotation.JsonInclude;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
+import java.time.Duration;
 import java.time.LocalDateTime;
+import java.time.LocalTime;
 import java.util.UUID;
 
 @JsonInclude(JsonInclude.Include.NON_NULL)
@@ -22,7 +24,10 @@ public record PayrollJobResponse(
         Boolean downloadReady,
         String errorSummary,
         LocalDateTime createdAt,
-        LocalDateTime completedAt
+        LocalDateTime startedAt,
+        LocalDateTime completedAt,
+        Long durationMs,
+        Double rowsPerSecond
 ) {
     // Factory 1: POST /v1/payroll/upload
     public static PayrollJobResponse forUpload(PayrollJob job, boolean duplicate) {
@@ -31,7 +36,7 @@ public record PayrollJobResponse(
                 job.getPayrollMonth(),
                 job.getJobStatus(),
                 duplicate,
-                null, null, null, null, null, null, null, null, null
+                null, null, null, null, null, null, null, null, null, null, null, null
         );
     }
 
@@ -49,6 +54,18 @@ public record PayrollJobResponse(
                 || job.getJobStatus() == PayrollJob.JobStatus.PARTIAL)
                 && job.getSuccessCount() > 0;
 
+        Long durationMs = null;
+        Double rowsPerSecond = null;
+
+        if (job.getStartedAt() != null && job.getCompletedAt() != null) {
+            durationMs = Duration.between(job.getStartedAt(), job.getCompletedAt()).toMillis();
+
+            if (durationMs > 0 && total > 0) {
+                rowsPerSecond = BigDecimal.valueOf(total * 1000.0 / durationMs)
+                        .setScale(2, RoundingMode.HALF_UP)
+                        .doubleValue();
+            }
+        }
         return new PayrollJobResponse(
                 job.getJobId(),
                 job.getPayrollMonth(),
@@ -62,7 +79,10 @@ public record PayrollJobResponse(
                 downloadReady,
                 job.getErrorSummary(),
                 job.getCreatedAt(),
-                job.getCompletedAt()
+                job.getStartedAt(),
+                job.getCompletedAt(),
+                durationMs,
+                rowsPerSecond
         );
     }
 }

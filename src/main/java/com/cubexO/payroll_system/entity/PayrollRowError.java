@@ -19,8 +19,14 @@ import java.util.UUID;
 public class PayrollRowError {
 
     @Id
-    @GeneratedValue(strategy = GenerationType.IDENTITY)
+    @GeneratedValue(strategy = GenerationType.SEQUENCE, generator = "payroll_row_error_seq")
+    @SequenceGenerator(
+            name = "payroll_row_error_seq",
+            sequenceName = "payroll_row_error_id_seq",
+            allocationSize = 250
+    )
     private Long id;
+
 
     @Column(name = "job_id", nullable = false)
     private UUID jobId;

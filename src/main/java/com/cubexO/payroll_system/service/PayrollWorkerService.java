@@ -37,9 +37,11 @@ public class PayrollWorkerService {
 
     @Async("payrollTaskExecutor")
     public void processPayrollFile(UUID jobId, Path filePath, YearMonth payrollMonth) {
+
         PayrollJob job = jobRepository.findById(jobId).orElseThrow();
         job.setJobStatus(PayrollJob.JobStatus.PROCESSING);
-        jobRepository.save(job);
+        job.setStartedAt(LocalDateTime.now());
+        job = jobRepository.save(job); // reassign the job so it gets the updated version version
 
         int rowNumber = 0;
         int success = 0;
@@ -84,7 +86,7 @@ public class PayrollWorkerService {
                     int[] count = flushBatch(jobId, candidateBatch, errorBatch);
                     success += count[0];
                     failed += count[1];
-                    updateProgress(job, rowNumber, success, failed);
+                    job = updateProgress(job, rowNumber, success, failed);
                 }
             }
             if (!candidateBatch.isEmpty() || !errorBatch.isEmpty()) {
@@ -92,13 +94,16 @@ public class PayrollWorkerService {
                 success += counts[0];
                 failed += counts[1];
             }
-            finalizeJob(job, rowNumber, success, failed);
+            job = finalizeJob(job, rowNumber, success, failed);
         } catch (Exception fatalEx) {
             log.error("Fatal error processing jobId={}", jobId, fatalEx);
-            job.setJobStatus(PayrollJob.JobStatus.FAILED);
-            job.setErrorSummary(truncate("Fatal file error: " + fatalEx.getMessage(), 1000));
-            job.setCompletedAt(LocalDateTime.now());
-            jobRepository.save(job);
+
+            jobRepository.findById(jobId).ifPresent(freshJob -> {
+                freshJob.setJobStatus(PayrollJob.JobStatus.FAILED);
+                freshJob.setErrorSummary(truncate("Fatal file error: " + fatalEx.getMessage(), 1000));
+                freshJob.setCompletedAt(LocalDateTime.now());
+                jobRepository.save(freshJob);
+            });
         }
     }
 
@@ -208,11 +213,12 @@ public class PayrollWorkerService {
                     );
                 }
 
-                if (!requestPayrollMonth.equals(csvMonth)) {
+                if (requestPayrollMonth != null && !requestPayrollMonth.equals(csvMonth)) {
                     throw new IllegalArgumentException(
                             "CSV payroll_month does not match the job month."
                     );
                 }
+                effectiveMonth = csvMonth;
             }
         }
 
@@ -280,14 +286,14 @@ public class PayrollWorkerService {
         }
     }
 
-    private void updateProgress(PayrollJob job, int processed, int success, int failed) {
+    private PayrollJob updateProgress(PayrollJob job, int processed, int success, int failed) {
         job.setProcessedRows(processed);
         job.setSuccessCount(success);
         job.setFailedCount(failed);
-        jobRepository.save(job);
+        return jobRepository.save(job);
     }
 
-    private void finalizeJob(PayrollJob job, int totalRows, int success, int failed) {
+    private PayrollJob finalizeJob(PayrollJob job, int totalRows, int success, int failed) {
         job.setTotalRows(totalRows);
         job.setProcessedRows(totalRows);
         job.setSuccessCount(success);
@@ -307,7 +313,7 @@ public class PayrollWorkerService {
             job.setJobStatus(PayrollJob.JobStatus.COMPLETED);
             job.setErrorSummary("All " + totalRows + " rows processed successfully.");
         }
-        jobRepository.save(job);
+        return jobRepository.save(job);
     }
     private String truncate(String value, int maxLen) {
         if (value == null) return "";

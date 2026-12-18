@@ -19,6 +19,9 @@ public class PayrollJob {
     @Id
     private UUID jobId;
 
+    @Version
+    private Long version;
+
     @Column(nullable = false)
     private String payrollMonth;
 

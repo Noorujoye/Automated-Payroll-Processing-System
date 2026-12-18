@@ -41,7 +41,7 @@ public class GlobalExceptionHandler extends RuntimeException {
             MethodArgumentTypeMismatchException exception) {
         String msg =
                 "Invalid value for parameter " + exception.getMessage() + "." +  "Expected YYYY-MM format for payroll_month.";
-         return ResponseEntity.status(413).body(ApiResponse.error(msg));
+         return ResponseEntity.badRequest().body(ApiResponse.error(msg));
     }
 
     @ExceptionHandler(MaxUploadSizeExceededException.class)
@@ -60,4 +60,11 @@ public class GlobalExceptionHandler extends RuntimeException {
         return ResponseEntity.status(HttpStatus.CONFLICT)
                 .body(ApiResponse.error(ex.getMessage()));
     }
+
+    @ExceptionHandler(IllegalStateException.class)
+    public ResponseEntity<ApiResponse<Void>> handleIllegalState(IllegalStateException ex) {
+        return ResponseEntity.status(HttpStatus.CONFLICT)
+                .body(ApiResponse.error(ex.getMessage()));
+    }
+
 }
