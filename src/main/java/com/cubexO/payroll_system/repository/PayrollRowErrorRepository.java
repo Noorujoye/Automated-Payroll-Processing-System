@@ -15,4 +15,6 @@ public interface PayrollRowErrorRepository extends JpaRepository<PayrollRowError
     Page<PayrollRowError> findByJobIdOrderByIdAsc(UUID jobId, Pageable pageable);
 
     Page<PayrollRowError> findByJobIdOrderByRowNumberAsc(UUID jobId, Pageable pageable);
+
+    void deleteByJobId(UUID jobId);
 }

@@ -2,6 +2,7 @@ package com.cubexO.payroll_system.service;
 
 import com.cubexO.payroll_system.dto.PayrollJobResponse;
 import com.cubexO.payroll_system.dto.PayrollJobResultsResponse;
+import com.cubexO.payroll_system.dto.PayrollJobSummaryResponse;
 import com.cubexO.payroll_system.dto.PayrollRecordDownloadRow;
 import com.cubexO.payroll_system.entity.PayrollJob;
 import com.cubexO.payroll_system.entity.PayrollRecord;
@@ -11,6 +12,7 @@ import com.cubexO.payroll_system.exception.WrongFileTypeException;
 import com.cubexO.payroll_system.repository.PayrollJobRepository;
 import com.cubexO.payroll_system.repository.PayrollRecordRepository;
 import com.cubexO.payroll_system.repository.PayrollRowErrorRepository;
+import jakarta.annotation.PostConstruct;
 import lombok.RequiredArgsConstructor;
 import org.apache.commons.csv.CSVFormat;
 import org.apache.commons.csv.CSVPrinter;
@@ -31,7 +33,7 @@ import java.nio.file.Paths;
 import java.nio.file.StandardCopyOption;
 import java.security.DigestInputStream;
 import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
+import java.time.LocalDateTime;
 import java.time.YearMonth;
 import java.time.format.DateTimeParseException;
 import java.util.*;
@@ -54,64 +56,62 @@ public class PayrollService {
     );
     private static final Path UPLOAD_DIR = Paths.get("uploads/payroll");
 
+
     public PayrollJobResponse initiatePayrollUpload(MultipartFile file, YearMonth payrollMonth) {
 
-        //validating fileType and expected columns
+        // 1. Validate file type, headers, and resolve month
         YearMonth effectiveMonth = validateCSV(file, payrollMonth);
 
-        Path tempOrSavedPath = null;
+        // 2. Compute SHA-256 hash directly from stream BEFORE writing to disk
+        String fileHash = computeFileHash(file, effectiveMonth);
+
+        // 3. Idempotency check in DB before any disk I/O
+        Optional<PayrollJob> existingJob = jobRepository.findByFileHash(fileHash);
+        if (existingJob.isPresent() && existingJob.get().getJobStatus() != PayrollJob.JobStatus.FAILED) {
+            return PayrollJobResponse.forUpload(existingJob.get(), true);
+        }
+
+        Path savedPath = null;
         try {
-            //File is new , save file for further processing
-            Files.createDirectories(UPLOAD_DIR);
-            UUID jobId = UUID.randomUUID();
-            Path normalizedBaseDir = UPLOAD_DIR.toAbsolutePath().normalize();
-            tempOrSavedPath = normalizedBaseDir.resolve(
-                    jobId + "_" + effectiveMonth + ".csv"
-            );
-            //save file to disk and computing SHA-256 hash for unique entry
-            String fileHash = saveAndComputeFileHash(file, tempOrSavedPath, effectiveMonth);
-
-            // Idempotency:
-            //Check DB — if duplicate, exit before writing anything to disk!
-            Optional<PayrollJob> existingJob = jobRepository.findByFileHash(fileHash);
-
-            if (existingJob.isPresent() && existingJob.get().getJobStatus() != PayrollJob.JobStatus.FAILED) {
-                Files.deleteIfExists(tempOrSavedPath); //delete current file saved, if already job is present in db
-                return PayrollJobResponse.forUpload(existingJob.get(), true);
-            }
-
-            // if previous file upload is failed then archives its hash so that retry can work
+            // 4. Archive failed job's hash if this is a retry
             if (existingJob.isPresent()) {
                 PayrollJob failedJob = existingJob.get();
                 failedJob.setFileHash(fileHash + "_FAILED_" + failedJob.getJobId());
                 jobRepository.saveAndFlush(failedJob);
             }
 
+            // 5. Save file to disk now that we know it's valid and non-duplicate
+            Files.createDirectories(UPLOAD_DIR);
+            UUID jobId = UUID.randomUUID();
+            Path normalizedBaseDir = UPLOAD_DIR.toAbsolutePath().normalize();
+            savedPath = normalizedBaseDir.resolve(jobId + "_" + effectiveMonth + ".csv");
+
+            try (InputStream inputStream = file.getInputStream()) {
+                Files.copy(inputStream, savedPath, StandardCopyOption.REPLACE_EXISTING);
+            }
+
+            // 6. Save job metadata to DB
             PayrollJob job = PayrollJob.builder()
                     .jobId(jobId)
                     .payrollMonth(effectiveMonth.toString())
                     .totalRows(0)
                     .fileHash(fileHash)
-                    .filePath(tempOrSavedPath.toString())
+                    .filePath(savedPath.toString())
                     .jobStatus(PayrollJob.JobStatus.QUEUED)
                     .build();
 
-            //saving job, if there are changes in two table then I may use transaction
-            // commits immediately before async worker starts
             jobRepository.save(job);
 
-            //Trigger async background worker after job saved to db
-            workerService.processPayrollFile(jobId, tempOrSavedPath, effectiveMonth);
-            return PayrollJobResponse.forUpload(job , false);
+            // 7. Trigger async worker
+            workerService.processPayrollFile(jobId, savedPath, effectiveMonth);
+            return PayrollJobResponse.forUpload(job, false);
         } catch (DataIntegrityViolationException raceException) {
-            deleteQuietly(tempOrSavedPath);
-            // Recompute hash or query if concurrent request just inserted it
-            String hash = computeHashQuietly(file, effectiveMonth);
-            PayrollJob winningJob = jobRepository.findByFileHash(hash)
+            deleteQuietly(savedPath);
+            PayrollJob winningJob = jobRepository.findByFileHash(fileHash)
                     .orElseThrow(() -> raceException);
             return PayrollJobResponse.forUpload(winningJob, true);
         } catch (IOException e) {
-            deleteQuietly(tempOrSavedPath);
+            deleteQuietly(savedPath);
             throw new RuntimeException("Failed to process payroll upload file", e);
         }
     }
@@ -185,44 +185,7 @@ public class PayrollService {
         }
     }
 
-    /*
-    private String saveFileAndComputeHash(MultipartFile file, Path saveFilePath, YearMonth payrollMonth) throws IOException {
-        try {
-            MessageDigest digest = MessageDigest.getInstance("SHA-256");
-
-            try (InputStream inputStream = file.getInputStream();
-                 DigestInputStream digestStream = new DigestInputStream(inputStream, digest)) {
-                 Files.copy(digestStream, saveFilePath, StandardCopyOption.REPLACE_EXISTING);
-            }
-            digest.update(payrollMonth.toString().getBytes(StandardCharsets.UTF_8));
-
-            return HexFormat.of().formatHex(digest.digest());
-        } catch (NoSuchAlgorithmException e) {
-            throw new IllegalArgumentException("SHA-256 algorithm is not available!", e);
-        }
-    }
-
-     */
-
-
-    private String saveAndComputeFileHash(MultipartFile file, Path targetPath, YearMonth payrollMonth) throws IOException {
-        try {
-            MessageDigest digestInstance = MessageDigest.getInstance("SHA-256");
-            try (InputStream inputStream = file.getInputStream()) {
-                DigestInputStream dig = new  DigestInputStream(inputStream, digestInstance);
-                Files.copy(dig, targetPath, StandardCopyOption.REPLACE_EXISTING);
-            }
-            String monthKey = (payrollMonth != null) ?  payrollMonth.toString() : "CSV_EMBEDDED";
-            // same file for different or next month can be uploaded
-            digestInstance.update(monthKey.toString().getBytes(StandardCharsets.UTF_8));
-            // converts the byte arr into 64 char hex string
-            return HexFormat.of().formatHex(digestInstance.digest());
-        } catch (NoSuchAlgorithmException e) {
-            throw new IllegalStateException("SHA-256 algorithm is not available!", e);
-        }
-    }
-
-    private String computeHashQuietly(MultipartFile file, YearMonth payrollMonth) {
+    private String computeFileHash(MultipartFile file, YearMonth payrollMonth) {
         try {
             MessageDigest digest = MessageDigest.getInstance("SHA-256");
             try (InputStream is = file.getInputStream();
@@ -273,6 +236,10 @@ public class PayrollService {
     public void writeSuccessfulResultsCsv(UUID jobId, OutputStream output)
             throws IOException {
 
+        if (!jobRepository.existsById(jobId)) {
+            throw new JobNotFoundException("Payroll job not found: " + jobId);
+        }
+
         Pageable batchSize = PageRequest.of(0, DOWNLOAD_BATCH_SIZE);
         Long lastId = 0L;
 
@@ -280,8 +247,8 @@ public class PayrollService {
                 new OutputStreamWriter(output, StandardCharsets.UTF_8)
         );
 
-        try (CSVPrinter csvPrinter =
-                     new CSVPrinter(writer, CSVFormat.DEFAULT)) {
+        CSVPrinter csvPrinter =
+                     new CSVPrinter(writer, CSVFormat.DEFAULT);
 
             csvPrinter.printRecord(
                     "employee_id",
@@ -320,10 +287,71 @@ public class PayrollService {
 
                     lastId = row.id();
                 }
-
                 // Send this batch before reading the next one.
                 csvPrinter.flush();
             }
+    }
+
+    @PostConstruct
+    @Transactional
+    public void recoverInterruptedJobsOnStartup() {
+        List<PayrollJob> interrupted = jobRepository.findByJobStatusIn(
+                List.of(PayrollJob.JobStatus.PROCESSING, PayrollJob.JobStatus.QUEUED)
+        );
+        if (!interrupted.isEmpty()) {
+            for (PayrollJob job : interrupted) {
+                job.setJobStatus(PayrollJob.JobStatus.FAILED);
+                job.setErrorSummary("Job interrupted by server restart. Safe to retry without duplicating saved records.");
+                job.setCompletedAt(LocalDateTime.now());
+            }
+            jobRepository.saveAll(interrupted);
         }
+    }
+
+    @Transactional
+    public PayrollJobResponse retryJob(UUID jobId) {
+        // Pessimistic lock prevents concurrent retry race conditions
+        PayrollJob job = jobRepository.findByIdForUpdate(jobId)
+                .orElseThrow(() -> new JobNotFoundException("Payroll job not found: " + jobId));
+
+        if (job.getJobStatus() != PayrollJob.JobStatus.FAILED
+                && job.getJobStatus() != PayrollJob.JobStatus.PARTIAL) {
+            throw new IllegalStateException("Only FAILED or PARTIAL jobs can be retried. Current status: " + job.getJobStatus());
+        }
+
+        Path filePath = Paths.get(job.getFilePath());
+        if (!Files.exists(filePath)) {
+            throw new IllegalStateException("Original uploaded CSV file is no longer available on disk for retry. upload again");
+        }
+
+        // Clear previous row errors so retry produces a fresh error report
+        errorRepository.deleteByJobId(jobId);
+
+        job.setJobStatus(PayrollJob.JobStatus.QUEUED);
+        job.setErrorSummary("Retry queued...");
+        job.setStartedAt(null);
+        job.setCompletedAt(null);
+        jobRepository.save(job);
+
+        YearMonth month = YearMonth.parse(job.getPayrollMonth());
+
+        org.springframework.transaction.support.TransactionSynchronizationManager.registerSynchronization(
+                new org.springframework.transaction.support.TransactionSynchronization() {
+                    @Override
+                    public void afterCommit() {
+                        workerService.processPayrollFile(jobId, filePath, month);
+                    }
+                }
+        );
+
+        return PayrollJobResponse.forUpload(job, false);
+    }
+
+    @Transactional(readOnly = true)
+    public PayrollJobSummaryResponse getJobSummary(UUID jobId) {
+        if (!jobRepository.existsById(jobId)) {
+            throw new JobNotFoundException("Payroll job not found: " + jobId);
+        }
+        return recordRepository.calculateJobSummary(jobId);
     }
 }

@@ -24,7 +24,12 @@ import java.util.UUID;
 public class PayrollRecord {
 
     @Id
-    @GeneratedValue(strategy = GenerationType.IDENTITY)
+    @GeneratedValue(strategy = GenerationType.SEQUENCE, generator = "payroll_record_seq")
+    @SequenceGenerator(
+            name = "payroll_record_seq",
+            sequenceName = "payroll_record_id_seq",
+            allocationSize = 250
+    )
     private Long id;
 
     @Column(name = "job_id", nullable = false)

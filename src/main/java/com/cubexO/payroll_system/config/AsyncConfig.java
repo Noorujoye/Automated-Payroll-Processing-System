@@ -17,9 +17,9 @@ public class AsyncConfig {
     public Executor payrollTaskExecutor() {
 
         ThreadPoolTaskExecutor executor = new ThreadPoolTaskExecutor();
-        executor.setCorePoolSize(2);
-        executor.setMaxPoolSize(4);
-        executor.setQueueCapacity(50);
+        executor.setCorePoolSize(2); // minimum 2 bg threads are always ready to handle if more than 2 files.
+        executor.setMaxPoolSize(4); // if queue is full then max thread size increase to 4
+        executor.setQueueCapacity(50); // in memory (RAM queue capacity)
         executor.setRejectedExecutionHandler(new ThreadPoolExecutor.CallerRunsPolicy());
         executor.setThreadNamePrefix("payroll-worker-");
         executor.initialize();
@@ -28,3 +28,5 @@ public class AsyncConfig {
         return executor;
     }
 }
+
+// if queue (size = 50) is full and 4 threads are also busy then http thread itself execute that task.

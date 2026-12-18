@@ -3,6 +3,7 @@ package com.cubexO.payroll_system.controller;
 import com.cubexO.payroll_system.dto.ApiResponse;
 import com.cubexO.payroll_system.dto.PayrollJobResponse;
 import com.cubexO.payroll_system.dto.PayrollJobResultsResponse;
+import com.cubexO.payroll_system.dto.PayrollJobSummaryResponse;
 import com.cubexO.payroll_system.entity.PayrollJob;
 import com.cubexO.payroll_system.exception.DownloadNotReadyException;
 import com.cubexO.payroll_system.service.PayrollService;
@@ -47,24 +48,24 @@ public class PayrollController {
                 .body(ApiResponse.ok(msg, response));
     }
 
-    @GetMapping("/jobs/{job_id}")
+    @GetMapping("/jobs/{jobId}")
     public ResponseEntity<ApiResponse<PayrollJobResponse>> jobStatus(
-            @PathVariable("job_id") UUID jobId) {
+            @PathVariable("jobId") UUID jobId) {
         PayrollJobResponse status = payrollService.getJobStatus(jobId);
         return ResponseEntity.ok(ApiResponse.ok("Job status fetched successfully.", status));
     }
 
-    @GetMapping("/jobs/{job_id}/results")
+    @GetMapping("/jobs/{jobId}/results")
     public ResponseEntity<ApiResponse<PayrollJobResultsResponse>> job_result(
-            @PathVariable UUID job_id,
+            @PathVariable UUID jobId,
             @RequestParam(defaultValue = "0") int page,
             @RequestParam(defaultValue = "50") int size) {
-        PayrollJobResultsResponse results = payrollService.getJobResults(job_id, page, size);
+        PayrollJobResultsResponse results = payrollService.getJobResults(jobId, page, size);
         return ResponseEntity.ok(ApiResponse.ok("Job results fetched successfully.", results));
     }
 
-    @GetMapping("/jobs/{job_id}/download")
-    public ResponseEntity<StreamingResponseBody> download(@PathVariable("job_id") UUID jobId) {
+    @GetMapping("/jobs/{jobId}/download")
+    public ResponseEntity<StreamingResponseBody> download(@PathVariable("jobId") UUID jobId) {
 
         PayrollJobResponse status = payrollService.getJobStatus(jobId);
 
@@ -83,5 +84,19 @@ public class PayrollController {
                                 .toString()
                 )
                 .body(body);
+    }
+
+    @PostMapping("/jobs/{jobId}/retry")
+    public ResponseEntity<ApiResponse<PayrollJobResponse>> retry(@PathVariable("jobId") UUID jobId) {
+        PayrollJobResponse response = payrollService.retryJob(jobId);
+        return ResponseEntity.accepted()
+                .body(ApiResponse.ok("Payroll job retry queued successfully.", response));
+    }
+
+    @GetMapping("/jobs/{jobId}/summary")
+    public ResponseEntity<ApiResponse<PayrollJobSummaryResponse>> jobSummary(
+            @PathVariable("jobId") UUID jobId) {
+        PayrollJobSummaryResponse summary = payrollService.getJobSummary(jobId);
+        return ResponseEntity.ok(ApiResponse.ok("Payroll summary fetched successfully.", summary));
     }
 }
