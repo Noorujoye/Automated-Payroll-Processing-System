@@ -35,6 +35,9 @@ public class PayrollRecord {
     @Column(name = "job_id", nullable = false)
     private UUID jobId;
 
+    @Column(name = "source_row_number")
+    private Integer sourceRowNumber;
+
     @Column(name = "employee_id", nullable = false, length = 64)
     private String employeeId;
 

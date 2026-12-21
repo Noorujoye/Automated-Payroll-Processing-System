@@ -11,8 +11,6 @@ import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
 import org.springframework.stereotype.Repository;
 import org.springframework.transaction.annotation.Transactional;
-import org.springframework.web.servlet.mvc.method.annotation.StreamingResponseBody;
-
 import java.util.Collection;
 import java.util.List;
 import java.util.Set;
@@ -21,7 +19,6 @@ import java.util.UUID;
 @Repository
 public interface PayrollRecordRepository extends JpaRepository<PayrollRecord, Long> {
 
-    boolean existsByEmployeeIdAndPayrollMonth(String employeeId, String  payrollMonth);
 
     @Query("SELECT r.employeeId FROM PayrollRecord r WHERE r.payrollMonth = :payrollMonth AND r.employeeId IN :employeeIds")
     Set<String> findExistingEmployeeIds(@Param("payrollMonth") String payrollMonth,
@@ -69,8 +66,28 @@ public interface PayrollRecordRepository extends JpaRepository<PayrollRecord, Lo
 """)
     PayrollJobSummaryResponse calculateJobSummary(@Param("jobId") UUID jobId);
 
-    @Query("SELECT r.employeeId FROM PayrollRecord r WHERE r.jobId = :jobId AND r.employeeId IN :employeeIds")
-    Set<String> findEmployeeIdsAlreadySavedForJob(@Param("jobId") UUID jobId,
-                                                  @Param("employeeIds") Collection<String> employeeIds);
 
+
+    @Query("""
+    SELECT r FROM PayrollRecord r
+    WHERE r.jobId = :jobId
+      AND (LOWER(r.employeeId) LIKE LOWER(CONCAT('%', :search, '%'))
+           OR LOWER(r.employeeName) LIKE LOWER(CONCAT('%', :search, '%')))
+    ORDER BY r.id ASC
+""")
+    Page<PayrollRecord> searchByJobId(@Param("jobId") UUID jobId,
+                                      @Param("search") String search,
+                                      Pageable pageable);
+
+
+    @Query("""
+    SELECT CONCAT(r.employeeId, '|', r.payrollMonth)
+    FROM PayrollRecord r
+    WHERE r.jobId = :jobId AND r.employeeId IN :employeeIds
+""")
+    Set<String> findSavedKeysForJob(@Param("jobId") UUID jobId,
+                                    @Param("employeeIds") Collection<String> employeeIds);
+
+
+    void deleteByJobId(UUID jobId);
 }

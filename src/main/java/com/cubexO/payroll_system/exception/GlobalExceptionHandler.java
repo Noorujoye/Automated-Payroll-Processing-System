@@ -1,9 +1,9 @@
 package com.cubexO.payroll_system.exception;
 
 import com.cubexO.payroll_system.dto.ApiResponse;
-import jakarta.servlet.http.HttpServletResponse;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.MethodArgumentNotValidException;
 import org.springframework.web.bind.MissingServletRequestParameterException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
@@ -11,10 +11,8 @@ import org.springframework.web.method.annotation.MethodArgumentTypeMismatchExcep
 import org.springframework.web.multipart.MaxUploadSizeExceededException;
 import org.springframework.web.multipart.support.MissingServletRequestPartException;
 
-import java.io.IOException;
-
 @RestControllerAdvice
-public class GlobalExceptionHandler extends RuntimeException {
+public class GlobalExceptionHandler {
 
     @ExceptionHandler(WrongFileTypeException.class)
     public ResponseEntity<ApiResponse<Void>> handleWrongFileType(
@@ -40,7 +38,7 @@ public class GlobalExceptionHandler extends RuntimeException {
     public ResponseEntity<ApiResponse<Void>> handleTypeMismatch(
             MethodArgumentTypeMismatchException exception) {
         String msg =
-                "Invalid value for parameter " + exception.getMessage() + "." +  "Expected YYYY-MM format for payroll_month.";
+                "Invalid value for parameter " + exception.getName() + "." +  "Expected YYYY-MM format for payroll_month.";
          return ResponseEntity.badRequest().body(ApiResponse.error(msg));
     }
 
@@ -65,6 +63,15 @@ public class GlobalExceptionHandler extends RuntimeException {
     public ResponseEntity<ApiResponse<Void>> handleIllegalState(IllegalStateException ex) {
         return ResponseEntity.status(HttpStatus.CONFLICT)
                 .body(ApiResponse.error(ex.getMessage()));
+    }
+
+    @ExceptionHandler(MethodArgumentNotValidException.class)
+    public ResponseEntity<ApiResponse<Void>> handleValidation(MethodArgumentNotValidException ex) {
+        String msg = ex.getBindingResult().getFieldErrors().stream()
+                .map(err -> err.getField() + ": " + err.getDefaultMessage())
+                .findFirst()
+                .orElse("Validation failed.");
+        return ResponseEntity.badRequest().body(ApiResponse.error(msg));
     }
 
 }

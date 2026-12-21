@@ -36,3 +36,18 @@ docs/
 test_data/
 uploads/
 qodana.yaml
+
+
+
+# Node / React
+frontend/node_modules/
+frontend/dist/
+
+# Backend builds & temp files
+backend/target/
+backend/uploads/
+target/
+uploads/
+*.csv
+!test_data/sample_payroll.csv
+all_code.txt

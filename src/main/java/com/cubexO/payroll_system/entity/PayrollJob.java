@@ -68,4 +68,16 @@ public class PayrollJob {
         PARTIAL,
         FAILED
     };
+
+    @Enumerated(EnumType.STRING)
+    @Column(nullable = false)
+    @Builder.Default
+    private ApprovalStatus approvalStatus = ApprovalStatus.PENDING_APPROVAL;
+
+    public enum ApprovalStatus {
+        PENDING_APPROVAL,
+        APPROVED,
+        VOIDED
+    }
+
 }
