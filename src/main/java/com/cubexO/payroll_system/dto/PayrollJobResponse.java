@@ -7,7 +7,6 @@ import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.time.Duration;
 import java.time.LocalDateTime;
-import java.time.LocalTime;
 import java.util.UUID;
 
 @JsonInclude(JsonInclude.Include.NON_NULL)
@@ -27,7 +26,8 @@ public record PayrollJobResponse(
         LocalDateTime startedAt,
         LocalDateTime completedAt,
         Long durationMs,
-        Double rowsPerSecond
+        Double rowsPerSecond,
+        PayrollJob.ApprovalStatus approvalStatus
 ) {
     // Factory 1: POST /v1/payroll/upload
     public static PayrollJobResponse forUpload(PayrollJob job, boolean duplicate) {
@@ -36,8 +36,7 @@ public record PayrollJobResponse(
                 job.getPayrollMonth(),
                 job.getJobStatus(),
                 duplicate,
-                null, null, null, null, null, null, null, null, null, null, null, null
-        );
+                null, null, null, null, null, null, null, null, null, null, null, null, job.getApprovalStatus());
     }
 
     // Factory 2: GET /v1/payroll/jobs/{job_id}
@@ -52,7 +51,8 @@ public record PayrollJobResponse(
 
         boolean downloadReady = (job.getJobStatus() == PayrollJob.JobStatus.COMPLETED
                 || job.getJobStatus() == PayrollJob.JobStatus.PARTIAL)
-                && job.getSuccessCount() > 0;
+                && job.getSuccessCount() > 0
+                && job.getApprovalStatus() != PayrollJob.ApprovalStatus.VOIDED;
 
         Long durationMs = null;
         Double rowsPerSecond = null;
@@ -82,7 +82,8 @@ public record PayrollJobResponse(
                 job.getStartedAt(),
                 job.getCompletedAt(),
                 durationMs,
-                rowsPerSecond
+                rowsPerSecond,
+                job.getApprovalStatus()
         );
     }
 }

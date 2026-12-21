@@ -1,7 +1,6 @@
 package com.cubexO.payroll_system.repository;
 
 import com.cubexO.payroll_system.entity.PayrollJob;
-import jakarta.persistence.Id;
 import jakarta.persistence.LockModeType;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.Pageable;
@@ -27,5 +26,12 @@ public interface PayrollJobRepository extends JpaRepository<PayrollJob, UUID> {
 
     List<PayrollJob> findByJobStatusIn(Collection<PayrollJob.JobStatus> statuses);
 
+    Page<PayrollJob> findAllByOrderByCreatedAtDesc(Pageable pageable);
 
+    Page<PayrollJob> findByPayrollMonthOrderByCreatedAtDesc(String payrollMonth, Pageable pageable);
+
+    Page<PayrollJob> findByJobStatusOrderByCreatedAtDesc(PayrollJob.JobStatus jobStatus, Pageable pageable);
+
+    Page<PayrollJob> findByPayrollMonthAndJobStatusOrderByCreatedAtDesc(
+            String payrollMonth, PayrollJob.JobStatus jobStatus, Pageable pageable);
 }

@@ -1,19 +1,24 @@
 package com.cubexO.payroll_system.service;
 
+import com.cubexO.payroll_system.dto.PayrollJobResponse;
 import com.cubexO.payroll_system.entity.PayrollJob;
 import com.cubexO.payroll_system.entity.PayrollRecord;
 import com.cubexO.payroll_system.entity.PayrollRowError;
+import com.cubexO.payroll_system.event.PayrollJobCompletedEvent;
+import com.cubexO.payroll_system.event.PayrollProgressEvent;
 import com.cubexO.payroll_system.repository.PayrollJobRepository;
 import com.cubexO.payroll_system.repository.PayrollRecordRepository;
 import com.cubexO.payroll_system.repository.PayrollRowErrorRepository;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.scheduling.annotation.Async;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.support.TransactionTemplate;
 import org.apache.commons.csv.CSVRecord;
 
+import java.io.IOException;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.nio.file.Path;
@@ -34,6 +39,8 @@ public class PayrollWorkerService {
     private final PayrollRecordRepository recordRepository;
     private final PayrollRowErrorRepository errorRepository;
     private final TransactionTemplate transactionTemplate;
+    private final ApplicationEventPublisher eventPublisher;
+    private final PayrollCalculating payrollCalculating;
 
     @Async("payrollTaskExecutor")
     public void processPayrollFile(UUID jobId, Path filePath, YearMonth payrollMonth) {
@@ -55,6 +62,12 @@ public class PayrollWorkerService {
         try (PayrollCsvReader csvReader = new PayrollCsvReader(filePath)) {
             csvReader.validateHeaders(payrollMonth !=null);
 
+            int totalRows = countRows(filePath, payrollMonth);
+            job.setTotalRows(totalRows);
+            job = jobRepository.save(job);
+
+            eventPublisher.publishEvent(new PayrollProgressEvent(jobId, PayrollJobResponse.forStatus(job)));
+
             for (CSVRecord csvRecord : csvReader.records()) {
                 if (csvReader.isBlankRow(csvRecord)) {
                     continue;
@@ -64,6 +77,7 @@ public class PayrollWorkerService {
 
                 try {
                     PayrollRecord record = validateAndCalculate(csvRecord, csvReader, jobId, payrollMonth);
+                    record.setSourceRowNumber(rowNumber);
                     String duplicateKey = record.getEmployeeId() + "|" + record.getPayrollMonth();
 
                     if (!seenInFile.add(duplicateKey)) {
@@ -102,7 +116,17 @@ public class PayrollWorkerService {
                 freshJob.setJobStatus(PayrollJob.JobStatus.FAILED);
                 freshJob.setErrorSummary(truncate("Fatal file error: " + fatalEx.getMessage(), 1000));
                 freshJob.setCompletedAt(LocalDateTime.now());
-                jobRepository.save(freshJob);
+                PayrollJob savedFatal = jobRepository.save(freshJob);
+                eventPublisher.publishEvent(new PayrollProgressEvent(
+                        savedFatal.getJobId(), PayrollJobResponse.forStatus(savedFatal)));
+                eventPublisher.publishEvent(new PayrollJobCompletedEvent(
+                        savedFatal.getJobId(),
+                        savedFatal.getPayrollMonth(),
+                        savedFatal.getJobStatus(),
+                        savedFatal.getTotalRows(),
+                        savedFatal.getSuccessCount(),
+                        savedFatal.getFailedCount(),
+                        savedFatal.getErrorSummary()));
             });
         }
     }
@@ -111,7 +135,7 @@ public class PayrollWorkerService {
         return PayrollRowError.builder()
                 .jobId(jobId)
                 .rowNumber(rowNumber)
-                .employeeId(empId)
+                .employeeId(empId == null ? null : truncate(empId, 64))
                 .rawRowData(truncate(employeeRecordLine, 2000))
                 .errorMessage(truncate(message, 500))
                 .build();
@@ -122,48 +146,67 @@ public class PayrollWorkerService {
         int batchFailed = 0;
 
         if (!candidateBatch.isEmpty()) {
-            Map<String, List<RowCandidate>> byMonth = candidateBatch.stream()
-                    .collect(Collectors.groupingBy(c -> c.record().getPayrollMonth()));
-            List<RowCandidate> toInsert = new ArrayList<>(candidateBatch.size());
-
-            for (var entry : byMonth.entrySet()) {
-                String month = entry.getKey();
-                List<String> empIds = entry.getValue().stream()
-                        .map(c -> c.record.getEmployeeId())
-                        .toList();
-
-                Set<String> alreadyInDb = recordRepository.findExistingEmployeeIds(month, empIds);
-
-                for (RowCandidate candidate : entry.getValue()) {
-                    PayrollRecord record = candidate.record();
-
-                    if (alreadyInDb.contains(record.getEmployeeId())) {
-                        batchFailed++;
-                        errorBatch.add(buildRowError(jobId, candidate.rowNumber(), record.getEmployeeId(),
-                                candidate.rawLine(),
-                                "Duplicate payroll record for employee " + record.getEmployeeId() + " in " + month));
-                    } else {
-                        toInsert.add(candidate);
-                    }
+            // 1. Check which employees were ALREADY saved by THIS job before a crash/retry
+            List<String> allBatchEmpIds = candidateBatch.stream()
+                    .map(c -> c.record().getEmployeeId())
+                    .toList();
+            Set<String> alreadySavedKeys = recordRepository.findSavedKeysForJob(jobId, allBatchEmpIds);
+            List<RowCandidate> remainingCandidates = new ArrayList<>(candidateBatch.size());
+            for (RowCandidate candidate : candidateBatch) {
+                String key = candidate.record().getEmployeeId() + "|" + candidate.record().getPayrollMonth();
+                if (alreadySavedKeys.contains(key)) {
+                    // Already persisted in a prior attempt of this same job -> count as success, skip re-insert!
+                    batchSuccess++;
+                } else {
+                    remainingCandidates.add(candidate);
                 }
             }
 
-            if (!toInsert.isEmpty()) {
-                try {
-                    List<PayrollRecord> records = toInsert.stream().map(RowCandidate::record).toList();
-                    transactionTemplate.executeWithoutResult(status -> recordRepository.saveAll(records));
-                    batchSuccess += records.size();
-                } catch (DataIntegrityViolationException batchEx) {
-                    // Fallback: isolate the exact failing row if a concurrent job inserted a duplicate mid-batch
-                    for (RowCandidate candidate : toInsert) {
-                        try {
-                            transactionTemplate.executeWithoutResult(status -> recordRepository.save(candidate.record()));
-                            batchSuccess++;
-                        } catch (DataIntegrityViolationException rowEx) {
+            // 2. For remaining rows, check if ANOTHER job already paid this employee for the same month
+            if (!remainingCandidates.isEmpty()) {
+                Map<String, List<RowCandidate>> byMonth = remainingCandidates.stream()
+                        .collect(Collectors.groupingBy(c -> c.record().getPayrollMonth()));
+                List<RowCandidate> toInsert = new ArrayList<>(remainingCandidates.size());
+
+                for (var entry : byMonth.entrySet()) {
+                    String month = entry.getKey();
+                    List<String> empIds = entry.getValue().stream()
+                            .map(c -> c.record().getEmployeeId())
+                            .toList();
+
+                    Set<String> alreadyInDb = recordRepository.findExistingEmployeeIds(month, empIds);
+
+                    for (RowCandidate candidate : entry.getValue()) {
+                        PayrollRecord record = candidate.record();
+
+                        if (alreadyInDb.contains(record.getEmployeeId())) {
                             batchFailed++;
-                            errorBatch.add(buildRowError(jobId, candidate.rowNumber(),
-                                    candidate.record().getEmployeeId(), candidate.rawLine(),
-                                    "Duplicate or constraint violation: " + rowEx.getMostSpecificCause().getMessage()));
+                            errorBatch.add(buildRowError(jobId, candidate.rowNumber(), record.getEmployeeId(),
+                                    candidate.rawLine(),
+                                    "Duplicate payroll record for employee " + record.getEmployeeId() + " in " + month));
+                        } else {
+                            toInsert.add(candidate);
+                        }
+                    }
+                }
+
+                if (!toInsert.isEmpty()) {
+                    try {
+                        List<PayrollRecord> records = toInsert.stream().map(RowCandidate::record).toList();
+                        transactionTemplate.executeWithoutResult(status -> recordRepository.saveAll(records));
+                        batchSuccess += records.size();
+                    } catch (DataIntegrityViolationException batchEx) {
+                        for (RowCandidate candidate : toInsert) {
+                            try {
+                                PayrollRecord freshRecord = copyForInsert(candidate.record());
+                                transactionTemplate.executeWithoutResult(status -> recordRepository.save(freshRecord));
+                                batchSuccess++;
+                            } catch (DataIntegrityViolationException rowEx) {
+                                batchFailed++;
+                                errorBatch.add(buildRowError(jobId, candidate.rowNumber(),
+                                        candidate.record().getEmployeeId(), candidate.rawLine(),
+                                        "Duplicate or constraint violation: " + rowEx.getMostSpecificCause().getMessage()));
+                            }
                         }
                     }
                 }
@@ -178,6 +221,21 @@ public class PayrollWorkerService {
         candidateBatch.clear();
         errorBatch.clear();
         return new int[]{batchSuccess, batchFailed};
+    }
+
+    private PayrollRecord copyForInsert(PayrollRecord record) {
+        return PayrollRecord.builder()
+                .jobId(record.getJobId())
+                .sourceRowNumber(record.getSourceRowNumber())
+                .employeeId(record.getEmployeeId())
+                .employeeName(record.getEmployeeName())
+                .payrollMonth(record.getPayrollMonth())
+                .monthlySalary(record.getMonthlySalary())
+                .workingDays(record.getWorkingDays())
+                .presentDays(record.getPresentDays())
+                .bonus(record.getBonus())
+                .netSalary(record.getNetSalary())
+                .build();
     }
 
     private PayrollRecord validateAndCalculate(
@@ -195,6 +253,10 @@ public class PayrollWorkerService {
 
         if (employeeName.isBlank()) {
             throw new IllegalArgumentException("name is required.");
+        }
+
+        if (employeeId.length() > 64 || employeeName.length() > 150) {
+            throw new IllegalArgumentException("employee_id max 64 chars and name max 150 chars.");
         }
 
         YearMonth effectiveMonth = requestPayrollMonth;
@@ -245,11 +307,11 @@ public class PayrollWorkerService {
 
         validateValues(monthlySalary, bonus, workingDays, presentDays);
 
-        BigDecimal netSalary = monthlySalary
-                .multiply(presentDays)
-                .divide(workingDays, 10, RoundingMode.HALF_EVEN)
-                .add(bonus)
-                .setScale(2, RoundingMode.HALF_UP);
+        BigDecimal netSalary = payrollCalculating.calculateNetSalary(monthlySalary, workingDays, presentDays, bonus);
+
+        if (netSalary.compareTo(new BigDecimal("10000000000")) >= 0) {
+            throw new IllegalArgumentException("net_salary exceeds allowed limit.");
+        }
 
         return PayrollRecord.builder()
                 .jobId(jobId)
@@ -262,16 +324,6 @@ public class PayrollWorkerService {
                 .bonus(bonus.setScale(2, RoundingMode.HALF_UP))
                 .netSalary(netSalary)
                 .build();
-    }
-
-    private BigDecimal parseDecimal(String value, String columnName) {
-        try {
-            return new BigDecimal(value);
-        } catch (NumberFormatException exception) {
-            throw new IllegalArgumentException(
-                    columnName + " must contain a valid number."
-            );
-        }
     }
 
     private String extractEmployeeIdSafely(
@@ -290,7 +342,9 @@ public class PayrollWorkerService {
         job.setProcessedRows(processed);
         job.setSuccessCount(success);
         job.setFailedCount(failed);
-        return jobRepository.save(job);
+        PayrollJob saved = jobRepository.save(job);
+        eventPublisher.publishEvent(new PayrollProgressEvent(saved.getJobId(), PayrollJobResponse.forStatus(saved)));
+        return saved;
     }
 
     private PayrollJob finalizeJob(PayrollJob job, int totalRows, int success, int failed) {
@@ -313,7 +367,19 @@ public class PayrollWorkerService {
             job.setJobStatus(PayrollJob.JobStatus.COMPLETED);
             job.setErrorSummary("All " + totalRows + " rows processed successfully.");
         }
-        return jobRepository.save(job);
+
+        PayrollJob saved = jobRepository.save(job);
+        eventPublisher.publishEvent(new PayrollProgressEvent(saved.getJobId(), PayrollJobResponse.forStatus(saved)));
+        eventPublisher.publishEvent(new PayrollJobCompletedEvent(
+                saved.getJobId(),
+                saved.getPayrollMonth(),
+                saved.getJobStatus(),
+                saved.getTotalRows(),
+                saved.getSuccessCount(),
+                saved.getFailedCount(),
+                saved.getErrorSummary()));
+
+        return saved;
     }
     private String truncate(String value, int maxLen) {
         if (value == null) return "";
@@ -347,6 +413,39 @@ public class PayrollWorkerService {
         return value != null && value.compareTo(BigDecimal.ZERO) > 0;
     }
 
+    private int countRows(Path filePath, YearMonth payrollMonth)
+            throws IOException {
+
+        int total = 0;
+
+        try (PayrollCsvReader reader = new PayrollCsvReader(filePath)) {
+            reader.validateHeaders(payrollMonth != null);
+
+            for (CSVRecord row : reader.records()) {
+                if (!reader.isBlankRow(row)) {
+                    total++;
+                }
+            }
+        }
+
+        return total;
+    }
+    private BigDecimal parseDecimal(String value, String columnName) {
+        try {
+            if (value.length() > 20 || !value.matches("[+-]?\\d+(\\.\\d{1,2})?")) {
+                throw new NumberFormatException();
+            }
+            BigDecimal number = new BigDecimal(value);
+            BigDecimal limit = columnName.endsWith("_days")
+                    ? new BigDecimal("1000") : new BigDecimal("10000000000");
+            if (number.abs().compareTo(limit) >= 0) {
+                throw new NumberFormatException();
+            }
+            return number;
+        } catch (NumberFormatException exception) {
+            throw new IllegalArgumentException(columnName + " must contain a valid number (max 2 decimals).");
+        }
+    }
     private record RowCandidate(int rowNumber, String rawLine, PayrollRecord record) {}
 
 }

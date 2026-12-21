@@ -9,7 +9,9 @@ import java.util.UUID;
 @Entity
 @Table(name = "payroll_row_errors",
         uniqueConstraints = @UniqueConstraint(name = "uk_payroll_row_errors_job_row",
-        columnNames = {"job_id", "row_number"})
+        columnNames = {"job_id", "row_number"}),
+
+        indexes = @Index(name = "idx_payroll_row_errors_job_id_id", columnList = "job_id, id")
 )
 @Getter
 @Setter

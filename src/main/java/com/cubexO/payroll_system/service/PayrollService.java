@@ -12,11 +12,13 @@ import com.cubexO.payroll_system.exception.WrongFileTypeException;
 import com.cubexO.payroll_system.repository.PayrollJobRepository;
 import com.cubexO.payroll_system.repository.PayrollRecordRepository;
 import com.cubexO.payroll_system.repository.PayrollRowErrorRepository;
+import com.cubexO.payroll_system.service.cache.PayrollCacheService;
 import jakarta.annotation.PostConstruct;
 import lombok.RequiredArgsConstructor;
 import org.apache.commons.csv.CSVFormat;
 import org.apache.commons.csv.CSVPrinter;
 import org.apache.commons.csv.CSVRecord;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.PageRequest;
@@ -46,8 +48,13 @@ public class PayrollService {
     private final PayrollWorkerService workerService;
     private final PayrollRecordRepository recordRepository;
     private final PayrollRowErrorRepository errorRepository;
+    private final PayrollCacheService cacheService;
 
-    private static final int DOWNLOAD_BATCH_SIZE = 1_000;
+    @Value("${DOWNLOAD_BATCH_SIZE:1000}")
+    private int DOWNLOAD_BATCH_SIZE;
+
+    @Value("${payroll.recover-on-startup:true}")
+    private boolean recoverOnStartup;
 
     private static final Set<String> ALLOWED_MIME_TYPES = Set.of(
             "text/csv",
@@ -67,19 +74,11 @@ public class PayrollService {
 
         // 3. Idempotency check in DB before any disk I/O
         Optional<PayrollJob> existingJob = jobRepository.findByFileHash(fileHash);
-        if (existingJob.isPresent() && existingJob.get().getJobStatus() != PayrollJob.JobStatus.FAILED) {
+        if (existingJob.isPresent()) {
             return PayrollJobResponse.forUpload(existingJob.get(), true);
         }
-
         Path savedPath = null;
         try {
-            // 4. Archive failed job's hash if this is a retry
-            if (existingJob.isPresent()) {
-                PayrollJob failedJob = existingJob.get();
-                failedJob.setFileHash(fileHash + "_FAILED_" + failedJob.getJobId());
-                jobRepository.saveAndFlush(failedJob);
-            }
-
             // 5. Save file to disk now that we know it's valid and non-duplicate
             Files.createDirectories(UPLOAD_DIR);
             UUID jobId = UUID.randomUUID();
@@ -200,6 +199,7 @@ public class PayrollService {
         }
     }
 
+    @Transactional(readOnly = true)
     public PayrollJobResponse getJobStatus(UUID jobId) {
 
         PayrollJob job = jobRepository.findById(jobId).orElseThrow(
@@ -213,24 +213,6 @@ public class PayrollService {
             try { Files.deleteIfExists(path);
             } catch (IOException ignored) {}
         }
-    }
-
-    @Transactional(readOnly = true)
-    public PayrollJobResultsResponse getJobResults(UUID jobId, int page, int size) {
-
-        PayrollJob existingJob = jobRepository.findById(jobId).orElseThrow(
-                () -> new JobNotFoundException("Payroll job not found: " + jobId)
-        );
-
-        int safePage = Math.max(0 , page);
-        int safeSize = Math.min(Math.max(1, size), 50);
-
-        Pageable pageable = PageRequest.of(safePage, safeSize);
-
-        Page<PayrollRecord> recordPage = recordRepository.findByJobIdOrderByIdAsc(jobId, pageable);
-        Page<PayrollRowError> errorPage = errorRepository.findByJobIdOrderByRowNumberAsc(jobId, pageable);
-
-        return PayrollJobResultsResponse.of(existingJob, recordPage, errorPage);
     }
 
     public void writeSuccessfulResultsCsv(UUID jobId, OutputStream output)
@@ -247,8 +229,8 @@ public class PayrollService {
                 new OutputStreamWriter(output, StandardCharsets.UTF_8)
         );
 
-        CSVPrinter csvPrinter =
-                     new CSVPrinter(writer, CSVFormat.DEFAULT);
+        try(CSVPrinter csvPrinter =
+                     new CSVPrinter(writer, CSVFormat.DEFAULT)) {
 
             csvPrinter.printRecord(
                     "employee_id",
@@ -274,9 +256,10 @@ public class PayrollService {
                 }
 
                 for (PayrollRecordDownloadRow row : rows) {
+
                     csvPrinter.printRecord(
-                            row.employeeId(),
-                            row.employeeName(),
+                            safeCsvCell(row.employeeId()),
+                            safeCsvCell(row.employeeName()),
                             row.payrollMonth(),
                             row.monthlySalary(),
                             row.workingDays(),
@@ -290,11 +273,15 @@ public class PayrollService {
                 // Send this batch before reading the next one.
                 csvPrinter.flush();
             }
+        }
     }
+
 
     @PostConstruct
     @Transactional
     public void recoverInterruptedJobsOnStartup() {
+
+        if (!recoverOnStartup) return;
         List<PayrollJob> interrupted = jobRepository.findByJobStatusIn(
                 List.of(PayrollJob.JobStatus.PROCESSING, PayrollJob.JobStatus.QUEUED)
         );
@@ -310,9 +297,12 @@ public class PayrollService {
 
     @Transactional
     public PayrollJobResponse retryJob(UUID jobId) {
+        cacheService.evictSummary(jobId);
         // Pessimistic lock prevents concurrent retry race conditions
+
         PayrollJob job = jobRepository.findByIdForUpdate(jobId)
                 .orElseThrow(() -> new JobNotFoundException("Payroll job not found: " + jobId));
+        if (job.getApprovalStatus() == PayrollJob.ApprovalStatus.VOIDED) throw new IllegalStateException("Voided job cannot be retried.");
 
         if (job.getJobStatus() != PayrollJob.JobStatus.FAILED
                 && job.getJobStatus() != PayrollJob.JobStatus.PARTIAL) {
@@ -328,10 +318,14 @@ public class PayrollService {
         errorRepository.deleteByJobId(jobId);
 
         job.setJobStatus(PayrollJob.JobStatus.QUEUED);
+        job.setProcessedRows(0);
+        job.setSuccessCount(0);
+        job.setFailedCount(0);
         job.setErrorSummary("Retry queued...");
         job.setStartedAt(null);
         job.setCompletedAt(null);
         jobRepository.save(job);
+
 
         YearMonth month = YearMonth.parse(job.getPayrollMonth());
 
@@ -349,9 +343,151 @@ public class PayrollService {
 
     @Transactional(readOnly = true)
     public PayrollJobSummaryResponse getJobSummary(UUID jobId) {
+        PayrollJob job = jobRepository.findById(jobId)
+                .orElseThrow(() -> new JobNotFoundException("Payroll job not found: " + jobId));
+
+        boolean cacheable = (job.getJobStatus() == PayrollJob.JobStatus.COMPLETED
+                || job.getJobStatus() == PayrollJob.JobStatus.PARTIAL)
+                && job.getApprovalStatus() != PayrollJob.ApprovalStatus.VOIDED;
+
+        if (cacheable) {
+            Optional<PayrollJobSummaryResponse> cached = cacheService.getCachedSummary(jobId);
+            if (cached.isPresent()) {
+                return cached.get();
+            }
+        }
+
+        PayrollJobSummaryResponse summary = recordRepository.calculateJobSummary(jobId);
+        if (cacheable) {
+            cacheService.cacheSummary(jobId, summary);
+        }
+        return summary;
+    }
+
+    private String safeCsvCell(String value) {
+        if (value == null || value.isEmpty()) return "";
+        char first = value.charAt(0);
+        if (first == '=' || first == '+' || first == '-' || first == '@' || first == '\t' || first == '\r') {
+            return "'" + value;
+        }
+        return value;
+    }
+
+    @Transactional(readOnly = true)
+    public Page<PayrollJobResponse> listJobs(YearMonth month, PayrollJob.JobStatus status, int page, int size) {
+        int safePage = Math.max(0, page);
+        int safeSize = Math.min(Math.max(1, size), 50);
+        Pageable pageable = PageRequest.of(safePage, safeSize);
+
+        Page<PayrollJob> jobs;
+        if (month != null && status != null) {
+            jobs = jobRepository.findByPayrollMonthAndJobStatusOrderByCreatedAtDesc(month.toString(), status, pageable);
+        } else if (month != null) {
+            jobs = jobRepository.findByPayrollMonthOrderByCreatedAtDesc(month.toString(), pageable);
+        } else if (status != null) {
+            jobs = jobRepository.findByJobStatusOrderByCreatedAtDesc(status, pageable);
+        } else {
+            jobs = jobRepository.findAllByOrderByCreatedAtDesc(pageable);
+        }
+
+        return jobs.map(PayrollJobResponse::forStatus);
+    }
+
+    @Transactional(readOnly = true)
+    public PayrollJobResultsResponse getJobResults(UUID jobId, String search, int page, int size) {
+        PayrollJob existingJob = jobRepository.findById(jobId)
+                .orElseThrow(() -> new JobNotFoundException("Payroll job not found: " + jobId));
+
+        int safePage = Math.max(0, page);
+        int safeSize = Math.min(Math.max(1, size), 50);
+        Pageable pageable = PageRequest.of(safePage, safeSize);
+
+        boolean hasSearch = search != null && !search.isBlank();
+        String trimmed = hasSearch ? search.trim() : null;
+
+        Page<PayrollRecord> recordPage = hasSearch
+                ? recordRepository.searchByJobId(jobId, trimmed, pageable)
+                : recordRepository.findByJobIdOrderByIdAsc(jobId, pageable);
+
+        Page<PayrollRowError> errorPage = hasSearch
+                ? errorRepository.searchByJobId(jobId, trimmed, pageable)
+                : errorRepository.findByJobIdOrderByRowNumberAsc(jobId, pageable);
+
+        return PayrollJobResultsResponse.of(existingJob, recordPage, errorPage);
+    }
+
+    public void writeErrorResultsCsv(UUID jobId, OutputStream output) throws IOException {
         if (!jobRepository.existsById(jobId)) {
             throw new JobNotFoundException("Payroll job not found: " + jobId);
         }
-        return recordRepository.calculateJobSummary(jobId);
+
+        Pageable batchSize = PageRequest.of(0, DOWNLOAD_BATCH_SIZE);
+        Long lastId = 0L;
+
+        BufferedWriter writer = new BufferedWriter(new OutputStreamWriter(output, StandardCharsets.UTF_8));
+        try (CSVPrinter csvPrinter = new CSVPrinter(writer, CSVFormat.DEFAULT)) {
+            csvPrinter.printRecord("row_number", "employee_id", "error_message", "raw_row_data");
+
+            while (true) {
+                List<PayrollRowError> errors = errorRepository.findErrorDownloadBatch(jobId, lastId, batchSize);
+                if (errors.isEmpty()) break;
+
+                for (PayrollRowError err : errors) {
+                    csvPrinter.printRecord(
+                            err.getRowNumber(),
+                            safeCsvCell(err.getEmployeeId()),
+                            safeCsvCell(err.getErrorMessage()),
+                            safeCsvCell(err.getRawRowData())
+                    );
+                    lastId = err.getId();
+                }
+                csvPrinter.flush();
+            }
+        }
+    }
+
+    @Transactional
+    public PayrollJobResponse approveJob(UUID jobId) {
+        PayrollJob job = jobRepository.findByIdForUpdate(jobId)
+                .orElseThrow(() -> new JobNotFoundException("Payroll job not found: " + jobId));
+
+        if (job.getApprovalStatus() == PayrollJob.ApprovalStatus.APPROVED) {
+            throw new IllegalStateException("Payroll job is already approved.");
+        }
+        if (job.getApprovalStatus() == PayrollJob.ApprovalStatus.VOIDED) {
+            throw new IllegalStateException("Voided payroll job cannot be approved.");
+        }
+        if ((job.getJobStatus() != PayrollJob.JobStatus.COMPLETED && job.getJobStatus() != PayrollJob.JobStatus.PARTIAL)
+                || job.getSuccessCount() <= 0) {
+            throw new IllegalStateException("Only finished jobs with successful records can be approved.");
+        }
+
+        job.setApprovalStatus(PayrollJob.ApprovalStatus.APPROVED);
+        return PayrollJobResponse.forStatus(jobRepository.save(job));
+    }
+
+    @Transactional
+    public PayrollJobResponse voidJob(UUID jobId) {
+        cacheService.evictSummary(jobId);
+        PayrollJob job = jobRepository.findByIdForUpdate(jobId)
+                .orElseThrow(() -> new JobNotFoundException("Payroll job not found: " + jobId));
+
+        if (job.getApprovalStatus() == PayrollJob.ApprovalStatus.APPROVED) {
+            throw new IllegalStateException("Approved payroll cannot be voided.");
+        }
+        if (job.getApprovalStatus() == PayrollJob.ApprovalStatus.VOIDED) {
+            throw new IllegalStateException("Payroll job is already voided.");
+        }
+        if (job.getJobStatus() == PayrollJob.JobStatus.QUEUED || job.getJobStatus() == PayrollJob.JobStatus.PROCESSING) {
+            throw new IllegalStateException("Wait for processing to finish before voiding.");
+        }
+
+        recordRepository.deleteByJobId(jobId);
+        errorRepository.deleteByJobId(jobId);
+
+        job.setApprovalStatus(PayrollJob.ApprovalStatus.VOIDED);
+        job.setFileHash(job.getFileHash() + "_VOIDED_" + job.getJobId());
+        job.setErrorSummary("Payroll job voided. Records cleared for re-upload.");
+        return PayrollJobResponse.forStatus(jobRepository.save(job));
     }
 }
