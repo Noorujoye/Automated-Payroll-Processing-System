@@ -28,7 +28,7 @@ services:
       retries: 10
 
   payroll-app:
-    build: .
+    build: ./backend
     container_name: payroll-app
     depends_on:
       postgres:
