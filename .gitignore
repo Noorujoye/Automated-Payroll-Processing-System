@@ -4,6 +4,23 @@ target/
 !**/src/main/**/target/
 !**/src/test/**/target/
 
+### Environment & Secrets ###
+.env
+.env.*
+!.env.example
+
+### Runtime, Uploads & Logs ###
+uploads/
+logs/
+*.log
+*.dump
+*.dumpstream
+*.csv
+!test_data/sample_payroll.csv
+test_data/
+docs/
+all_code.txt
+
 ### STS ###
 .apt_generated
 .classpath
@@ -14,10 +31,11 @@ target/
 .sts4-cache
 
 ### IntelliJ IDEA ###
-.idea
+.idea/
 *.iws
 *.iml
 *.ipr
+qodana.yaml
 
 ### NetBeans ###
 /nbproject/private/
@@ -32,22 +50,6 @@ build/
 ### VS Code ###
 .vscode/
 
-docs/
-test_data/
-uploads/
-qodana.yaml
-
-
-
-# Node / React
-frontend/node_modules/
-frontend/dist/
-
-# Backend builds & temp files
-backend/target/
-backend/uploads/
-target/
-uploads/
-*.csv
-!test_data/sample_payroll.csv
-all_code.txt
+### OS Junk ###
+.DS_Store
+Thumbs.db

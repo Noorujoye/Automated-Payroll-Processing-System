@@ -43,7 +43,7 @@ services:
       SPRING_DATASOURCE_PASSWORD: ${DB_PASSWORD:-postgres}
       SPRING_DATA_REDIS_HOST: redis
       SPRING_DATA_REDIS_PORT: 6379
-      JWT_SECRET: ${JWT_SECRET:-cubexo-payroll-super-secret-jwt-key-2026-change-in-prod}
+      JWT_SECRET: ${JWT_SECRET:-noorain-payroll-super-secret-jwt-key-2026-change-in-prod}
     volumes:
       - payroll_uploads:/app/uploads/payroll
 
