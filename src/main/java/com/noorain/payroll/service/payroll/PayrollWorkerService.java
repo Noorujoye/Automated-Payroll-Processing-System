@@ -35,6 +35,7 @@ import java.time.LocalDateTime;
 import java.time.YearMonth;
 import java.time.format.DateTimeParseException;
 import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.stream.Collectors;
 
 @Service
@@ -52,6 +53,18 @@ public class PayrollWorkerService {
     private final PayrollCalculating payrollCalculating;
     private final PayrollMetrics payrollMetrics;
 
+    private final Set<UUID> cancelledJobs = ConcurrentHashMap.newKeySet();
+
+    public void requestCancellation(UUID jobId) {
+        if (jobId != null) {
+            cancelledJobs.add(jobId);
+        }
+    }
+
+    public boolean isCancellationRequested(UUID jobId) {
+        return jobId != null && cancelledJobs.contains(jobId);
+    }
+
     @Async("payrollTaskExecutor")
     public void processPayrollFile(UUID jobId, Path filePath, YearMonth payrollMonth) {
         processPayrollFileInternal(jobId, filePath, payrollMonth);
@@ -60,10 +73,21 @@ public class PayrollWorkerService {
     void processPayrollFileInternal(UUID jobId, Path filePath, YearMonth payrollMonth) {
         long startNanos = System.nanoTime();
 
-        PayrollJob job = jobRepository.findById(jobId).orElseThrow();
-        job.setJobStatus(PayrollJob.JobStatus.PROCESSING);
-        job.setStartedAt(LocalDateTime.now());
-        job = jobRepository.save(job); // reassign the job so it gets the updated version
+        PayrollJob job = transactionTemplate.execute(status -> {
+            PayrollJob loaded = jobRepository.findByIdForUpdate(jobId).orElseThrow();
+            if (isCancellationRequested(jobId) || loaded.isCancelRequested()
+                    || loaded.getApprovalStatus() == PayrollJob.ApprovalStatus.VOIDED) {
+                return null;
+            }
+            loaded.setJobStatus(PayrollJob.JobStatus.PROCESSING);
+            loaded.setStartedAt(LocalDateTime.now());
+            return jobRepository.save(loaded);
+        });
+
+        if (job == null) {
+            cancelledJobs.remove(jobId);
+            return;
+        }
 
         int rowNumber = 0;
         int success = 0;
@@ -88,6 +112,12 @@ public class PayrollWorkerService {
             eventPublisher.publishEvent(new PayrollProgressEvent(jobId, PayrollJobResponse.forStatus(job)));
 
             for (CSVRecord csvRecord : csvReader.records()) {
+                if (isCancelledMidRun(jobId, rowNumber)) {
+                    candidateBatch.clear();
+                    errorBatch.clear();
+                    finalizeCancelled(jobId);
+                    return;
+                }
                 if (csvReader.isBlankRow(csvRecord)) {
                     continue;
                 }
@@ -124,13 +154,27 @@ public class PayrollWorkerService {
                     int[] count = flushBatch(jobId, candidateBatch, errorBatch);
                     success += count[0];
                     failed += count[1];
+                    if (isCancelledMidRun(jobId, rowNumber)) {
+                        finalizeCancelled(jobId);
+                        return;
+                    }
                     job = updateProgress(job, rowNumber, success, failed, countingStream.getBytesRead());
                 }
+            }
+            if (isCancelledMidRun(jobId, rowNumber)) {
+                candidateBatch.clear();
+                errorBatch.clear();
+                finalizeCancelled(jobId);
+                return;
             }
             if (!candidateBatch.isEmpty() || !errorBatch.isEmpty()) {
                 int[] counts = flushBatch(jobId, candidateBatch, errorBatch);
                 success += counts[0];
                 failed += counts[1];
+            }
+            if (isCancelledMidRun(jobId, rowNumber)) {
+                finalizeCancelled(jobId);
+                return;
             }
             job = finalizeJob(job, rowNumber, success, failed, startNanos);
         } catch (Exception fatalEx) {
@@ -157,6 +201,43 @@ public class PayrollWorkerService {
                         savedFatal.getFailedCount(),
                         savedFatal.getErrorSummary()));
             });
+        } finally {
+            cancelledJobs.remove(jobId);
+        }
+    }
+
+    private boolean isCancelledMidRun(UUID jobId, int rowNumber) {
+        if (cancelledJobs.contains(jobId)) {
+            return true;
+        }
+        return rowNumber > 0 && (rowNumber % BATCH_SIZE == 0)
+                && jobRepository.isCancelRequested(jobId).orElse(false);
+    }
+
+    private void finalizeCancelled(UUID jobId) {
+        recordRepository.deleteByJobId(jobId);
+        errorRepository.deleteByJobId(jobId);
+        PayrollJob cancelledJob = transactionTemplate.execute(status -> {
+            PayrollJob fresh = jobRepository.findByIdForUpdate(jobId).orElseThrow();
+            fresh.setCancelRequested(true);
+            fresh.setJobStatus(PayrollJob.JobStatus.FAILED);
+            fresh.setApprovalStatus(PayrollJob.ApprovalStatus.VOIDED);
+            if (fresh.getVoidedAt() == null) {
+                fresh.setVoidedAt(LocalDateTime.now());
+            }
+            fresh.setCompletedAt(LocalDateTime.now());
+            fresh.setSuccessCount(0);
+            fresh.setFailedCount(0);
+            String hash = fresh.getFileHash();
+            if (hash != null && !hash.contains("_CANCELLED_") && !hash.contains("_VOIDED_")) {
+                fresh.setFileHash(hash + "_CANCELLED_" + jobId);
+            }
+            fresh.setErrorSummary("Cancelled by user before completion. Records cleared so you can re-upload.");
+            return jobRepository.save(fresh);
+        });
+        if (cancelledJob != null) {
+            eventPublisher.publishEvent(
+                    new PayrollProgressEvent(cancelledJob.getJobId(), PayrollJobResponse.forStatus(cancelledJob)));
         }
     }
 

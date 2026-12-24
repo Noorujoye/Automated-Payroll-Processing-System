@@ -5,6 +5,7 @@ import org.apache.commons.csv.CSVFormat;
 import org.apache.commons.csv.CSVPrinter;
 import org.apache.commons.csv.CSVRecord;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.core.task.TaskRejectedException;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.data.domain.Page;
@@ -26,6 +27,7 @@ import com.noorain.payroll.dto.payroll.PayrollRecordDownloadRow;
 import com.noorain.payroll.entity.PayrollJob;
 import com.noorain.payroll.entity.PayrollRecord;
 import com.noorain.payroll.entity.PayrollRowError;
+import com.noorain.payroll.event.PayrollProgressEvent;
 import com.noorain.payroll.exception.JobNotFoundException;
 import com.noorain.payroll.exception.MakerCheckerViolationException;
 import com.noorain.payroll.exception.WrongFileTypeException;
@@ -60,6 +62,7 @@ public class PayrollService {
     private final PayrollCacheService cacheService;
     private final TransactionTemplate transactionTemplate;
     private final PayrollMetrics payrollMetrics;
+    private final ApplicationEventPublisher eventPublisher;
 
     @Value("${DOWNLOAD_BATCH_SIZE:1000}")
     private int DOWNLOAD_BATCH_SIZE;
@@ -538,6 +541,60 @@ public class PayrollService {
         payrollMetrics.recordJobVoided();
 
         return PayrollJobResponse.forStatus(savedJob);
+    }
+
+    @Transactional
+    public PayrollJobResponse cancelJob(UUID jobId) {
+        cacheService.evictSummary(jobId);
+        PayrollJob job = jobRepository.findByIdForUpdate(jobId)
+                .orElseThrow(() -> new JobNotFoundException("Payroll job not found: " + jobId));
+
+        if (job.getApprovalStatus() == PayrollJob.ApprovalStatus.VOIDED || job.isCancelRequested()) {
+            return PayrollJobResponse.forStatus(job);
+        }
+
+        if (job.getJobStatus() != PayrollJob.JobStatus.QUEUED
+                && job.getJobStatus() != PayrollJob.JobStatus.PROCESSING) {
+            throw new IllegalStateException(
+                    "Only queued or in-progress runs can be cancelled. Use Void after completion.");
+        }
+
+        workerService.requestCancellation(jobId);
+        String actor = currentActorEmail();
+        LocalDateTime now = LocalDateTime.now();
+
+        if (job.getJobStatus() == PayrollJob.JobStatus.QUEUED) {
+            job.setCancelRequested(true);
+            job.setJobStatus(PayrollJob.JobStatus.FAILED);
+            job.setApprovalStatus(PayrollJob.ApprovalStatus.VOIDED);
+            job.setVoidedBy(actor);
+            job.setVoidedAt(now);
+            job.setCompletedAt(now);
+            job.setSuccessCount(0);
+            job.setFailedCount(0);
+            String hash = job.getFileHash();
+            if (hash != null && !hash.contains("_CANCELLED_") && !hash.contains("_VOIDED_")) {
+                job.setFileHash(hash + "_CANCELLED_" + job.getJobId());
+            }
+            job.setErrorSummary("Cancelled by user before processing started.");
+            PayrollJob saved = jobRepository.saveAndFlush(job);
+            recordRepository.deleteByJobId(jobId);
+            errorRepository.deleteByJobId(jobId);
+
+            PayrollJobResponse response = PayrollJobResponse.forStatus(saved);
+            eventPublisher.publishEvent(new PayrollProgressEvent(jobId, response));
+            return response;
+        }
+
+        // While PROCESSING, avoid modifying the row with @Version-based save() to prevent optimistic lock races with the worker.
+        String summary = "Cancellation requested. Stopping batch cleanly...";
+        jobRepository.markCancelRequested(jobId, actor, now, summary);
+
+        job.setCancelRequested(true);
+        job.setVoidedBy(actor);
+        job.setVoidedAt(now);
+        job.setErrorSummary(summary);
+        return PayrollJobResponse.forStatus(job);
     }
 
     private String currentActorEmail() {
