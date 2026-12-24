@@ -1,0 +1,42 @@
+name: Deploy to Azure VM
+
+on:
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: Branch to deploy on the Azure VM
+        required: true
+        default: main
+
+jobs:
+  deploy:
+    name: Pull & Rebuild on Azure VM via SSH
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Configure SSH and deploy via Docker Compose
+        env:
+          AZURE_VM_HOST: ${{ secrets.AZURE_VM_HOST }}
+          AZURE_VM_USER: ${{ secrets.AZURE_VM_USER }}
+          AZURE_SSH_KEY: ${{ secrets.AZURE_SSH_KEY }}
+          TARGET_BRANCH: ${{ inputs.branch }}
+        run: |
+          if [ -z "$AZURE_VM_HOST" ] || [ -z "$AZURE_VM_USER" ] || [ -z "$AZURE_SSH_KEY" ]; then
+            echo "Set AZURE_VM_HOST, AZURE_VM_USER, and AZURE_SSH_KEY in GitHub Repository Secrets before running deploy."
+            exit 1
+          fi
+
+          mkdir -p ~/.ssh
+          printf '%s\n' "$AZURE_SSH_KEY" > ~/.ssh/id_rsa
+          chmod 600 ~/.ssh/id_rsa
+          ssh-keyscan -H "$AZURE_VM_HOST" >> ~/.ssh/known_hosts
+
+          ssh "${AZURE_VM_USER}@${AZURE_VM_HOST}" "
+            set -e
+            cd ~/Automated-Payroll-Processing-System
+            git fetch origin
+            git checkout $TARGET_BRANCH
+            git pull origin $TARGET_BRANCH
+            docker compose -f docker-compose.prod.yml up -d --build
+            docker image prune -f
+          "

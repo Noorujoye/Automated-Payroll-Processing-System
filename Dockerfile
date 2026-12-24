@@ -19,5 +19,7 @@ RUN addgroup -S appgroup && adduser -S appuser -G appgroup \
 COPY --from=build /app/target/*.jar app.jar
 USER appuser
 
+ENV JAVA_TOOL_OPTIONS="-XX:MaxRAMPercentage=75.0 -XX:+ExitOnOutOfMemoryError"
+
 EXPOSE 8080
 ENTRYPOINT ["java", "-jar", "app.jar"]
