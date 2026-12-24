@@ -151,4 +151,14 @@ public class PayrollController {
         return ResponseEntity
                 .ok(ApiResponse.ok("Payroll job voided and records cleared.", payrollService.voidJob(jobId)));
     }
+
+    @PostMapping("/jobs/{jobId}/cancel")
+    public ResponseEntity<ApiResponse<PayrollJobResponse>> cancelJob(@PathVariable("jobId") UUID jobId) {
+        PayrollJobResponse response = payrollService.cancelJob(jobId);
+        String msg = (response.status() == PayrollJob.JobStatus.FAILED
+                && response.approvalStatus() == PayrollJob.ApprovalStatus.VOIDED)
+                        ? "Payroll run cancelled."
+                        : "Cancellation requested; stopping processing cleanly.";
+        return ResponseEntity.ok(ApiResponse.ok(msg, response));
+    }
 }

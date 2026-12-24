@@ -235,6 +235,53 @@ class PayrollServiceTest {
     }
 
     @Test
+    void cancelJobVoidsQueuedRunsAndSignalsProcessingRuns() {
+        UUID queuedId = UUID.randomUUID();
+        jobRepository.save(PayrollJob.builder()
+                .jobId(queuedId)
+                .payrollMonth("2026-11")
+                .fileHash("hash-queued-" + queuedId)
+                .filePath("/tmp/queued.csv")
+                .jobStatus(PayrollJob.JobStatus.QUEUED)
+                .totalRows(0)
+                .build());
+
+        PayrollJobResponse cancelledQueued = payrollService.cancelJob(queuedId);
+        assertEquals(PayrollJob.JobStatus.FAILED, cancelledQueued.status());
+        assertEquals(PayrollJob.ApprovalStatus.VOIDED, cancelledQueued.approvalStatus());
+        assertTrue(Boolean.TRUE.equals(cancelledQueued.cancelRequested()));
+
+        PayrollJob reloaded = jobRepository.findById(queuedId).orElseThrow();
+        assertTrue(reloaded.getFileHash().contains("_CANCELLED_"));
+
+        UUID processingId = UUID.randomUUID();
+        jobRepository.save(PayrollJob.builder()
+                .jobId(processingId)
+                .payrollMonth("2026-11")
+                .fileHash("hash-proc-" + processingId)
+                .filePath("/tmp/proc.csv")
+                .jobStatus(PayrollJob.JobStatus.PROCESSING)
+                .totalRows(500)
+                .build());
+
+        PayrollJobResponse signalledProcessing = payrollService.cancelJob(processingId);
+        assertTrue(Boolean.TRUE.equals(signalledProcessing.cancelRequested()));
+        verify(workerService).requestCancellation(processingId);
+
+        UUID completedId = UUID.randomUUID();
+        jobRepository.save(PayrollJob.builder()
+                .jobId(completedId)
+                .payrollMonth("2026-11")
+                .fileHash("hash-done-" + completedId)
+                .filePath("/tmp/done.csv")
+                .jobStatus(PayrollJob.JobStatus.COMPLETED)
+                .totalRows(1)
+                .build());
+
+        assertThrows(IllegalStateException.class, () -> payrollService.cancelJob(completedId));
+    }
+
+    @Test
     void singlePassUploadReadsMultipartStreamExactlyOnceAndCleansStagingFiles() throws IOException {
         String csv = """
                 employee_id,name,monthly_salary,working_days,present_days,bonus,payroll_month

@@ -83,6 +83,8 @@ public class SecurityConfig {
                                                 .hasRole("HR_ADMIN")
                                                 .requestMatchers(HttpMethod.POST, "/v1/payroll/jobs/*/void")
                                                 .hasRole("HR_ADMIN")
+                                                .requestMatchers(HttpMethod.POST, "/v1/payroll/jobs/*/cancel")
+                                                .hasRole("HR_ADMIN")
                                                 .requestMatchers("/v1/payroll/**")
                                                 .hasAnyRole("HR_ADMIN", "FINANCE_VIEWER")
                                                 .requestMatchers("/v1/notifications/**")

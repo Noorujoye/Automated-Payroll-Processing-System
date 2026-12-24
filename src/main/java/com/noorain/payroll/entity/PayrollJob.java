@@ -82,6 +82,14 @@ public class PayrollJob {
     @Column(name = "voided_at")
     private LocalDateTime voidedAt;
 
+    @Column(name = "cancel_requested")
+    @Builder.Default
+    private Boolean cancelRequested = Boolean.FALSE;
+
+    public boolean isCancelRequested() {
+        return Boolean.TRUE.equals(cancelRequested);
+    }
+
     @PrePersist
     void ensureCreatedAt() {
         if (createdAt == null) {

@@ -32,7 +32,8 @@ public record PayrollJobResponse(
         String approvedBy,
         LocalDateTime approvedAt,
         String voidedBy,
-        LocalDateTime voidedAt) {
+        LocalDateTime voidedAt,
+        Boolean cancelRequested) {
     // Factory 1: POST /v1/payroll/upload
     public static PayrollJobResponse forUpload(PayrollJob job, boolean duplicate) {
         return new PayrollJobResponse(
@@ -43,7 +44,8 @@ public record PayrollJobResponse(
                 null, null, null, null, null, null, null, null, null, null, null, null,
                 job.getApprovalStatus(),
                 job.getCreatedBy(),
-                null, null, null, null);
+                null, null, null, null,
+                job.isCancelRequested());
     }
 
     // Factory 2: GET /v1/payroll/jobs/{job_id}
@@ -106,6 +108,7 @@ public record PayrollJobResponse(
                 job.getApprovedBy(),
                 job.getApprovedAt(),
                 job.getVoidedBy(),
-                job.getVoidedAt());
+                job.getVoidedAt(),
+                job.isCancelRequested());
     }
 }

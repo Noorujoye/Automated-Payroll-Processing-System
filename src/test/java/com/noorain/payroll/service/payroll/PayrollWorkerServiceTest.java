@@ -294,6 +294,21 @@ class PayrollWorkerServiceTest {
                 assertEquals(1, current.getSuccessCount());
         }
 
+        @Test
+        void stopsExecutionCleanlyWhenCancelledBeforeProcessing() throws Exception {
+                Path csvPath = writeCsv("cancelled.csv", """
+                                employee_id,name,monthly_salary,working_days,present_days,bonus
+                                C1,Cancelled Emp,50000,25,25,500
+                                """);
+                PayrollJob job = createQueuedJob("2026-12", csvPath);
+
+                workerService.requestCancellation(job.getJobId());
+                workerService.processPayrollFileInternal(job.getJobId(), csvPath, YearMonth.of(2026, 12));
+
+                assertEquals(0, recordRepository.findByJobIdOrderByIdAsc(job.getJobId(), PageRequest.of(0, 10))
+                                .getTotalElements());
+        }
+
         private Path writeCsv(String fileName, String content) throws IOException {
                 Path path = tempDir.resolve(fileName);
                 Files.writeString(path, content, StandardCharsets.UTF_8);
