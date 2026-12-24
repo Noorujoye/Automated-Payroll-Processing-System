@@ -23,8 +23,7 @@ public class PayrollCsvReader implements AutoCloseable {
             "monthly_salary",
             "working_days",
             "present_days",
-            "bonus"
-    );
+            "bonus");
 
     private final CSVParser parser;
     private final Map<String, Integer> headerIndexes;
@@ -58,8 +57,7 @@ public class PayrollCsvReader implements AutoCloseable {
 
                 if (indexes.putIfAbsent(normalizedHeader, index) != null) {
                     throw new IllegalArgumentException(
-                            "Duplicate CSV column: " + normalizedHeader
-                    );
+                            "Duplicate CSV column: " + normalizedHeader);
                 }
             }
 
@@ -88,16 +86,14 @@ public class PayrollCsvReader implements AutoCloseable {
         for (String requiredHeader : REQUIRED_HEADERS) {
             if (!headerIndexes.containsKey(requiredHeader)) {
                 throw new IllegalArgumentException(
-                        "Missing required CSV column: " + requiredHeader
-                );
+                        "Missing required CSV column: " + requiredHeader);
             }
         }
 
         if (!payrollMonthWasProvided
                 && !headerIndexes.containsKey("payroll_month")) {
             throw new IllegalArgumentException(
-                    "Provide payroll_month in the request or as a CSV column."
-            );
+                    "Provide payroll_month in the request or as a CSV column.");
         }
     }
 
@@ -106,14 +102,12 @@ public class PayrollCsvReader implements AutoCloseable {
 
         if (index == null) {
             throw new IllegalArgumentException(
-                    "Missing required CSV column: " + columnName
-            );
+                    "Missing required CSV column: " + columnName);
         }
 
         if (index >= record.size()) {
             throw new IllegalArgumentException(
-                    "Missing value for CSV column: " + columnName
-            );
+                    "Missing value for CSV column: " + columnName);
         }
 
         return record.get(index).trim();

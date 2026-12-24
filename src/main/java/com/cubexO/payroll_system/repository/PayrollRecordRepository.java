@@ -6,7 +6,7 @@ import com.cubexO.payroll_system.entity.PayrollRecord;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.Pageable;
 import org.springframework.data.jpa.repository.JpaRepository;
-
+import org.springframework.data.jpa.repository.Modifying;
 import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
 import org.springframework.stereotype.Repository;
@@ -89,5 +89,8 @@ public interface PayrollRecordRepository extends JpaRepository<PayrollRecord, Lo
                                     @Param("employeeIds") Collection<String> employeeIds);
 
 
-    void deleteByJobId(UUID jobId);
+    @Transactional
+    @Modifying(clearAutomatically = true, flushAutomatically = true)
+    @Query("DELETE FROM PayrollRecord r WHERE r.jobId = :jobId")
+    int deleteByJobId(@Param("jobId") UUID jobId);
 }

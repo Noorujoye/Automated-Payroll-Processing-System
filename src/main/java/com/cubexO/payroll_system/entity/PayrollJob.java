@@ -38,7 +38,13 @@ public class PayrollJob {
 
     @Column(name = "total_rows", nullable = false)
     @PositiveOrZero
-    private int totalRows; // will know it after reading whole file
+    private int totalRows; // finalized at completion in single-pass mode
+
+    @Column(name = "total_bytes")
+    private Long totalBytes;
+
+    @Column(name = "processed_bytes")
+    private Long processedBytes;
 
     @PositiveOrZero
     private int processedRows;
@@ -60,6 +66,28 @@ public class PayrollJob {
 
     @Column(nullable = true)
     private LocalDateTime completedAt;
+
+    @Column(name = "created_by", length = 120)
+    private String createdBy;
+
+    @Column(name = "approved_by", length = 120)
+    private String approvedBy;
+
+    @Column(name = "approved_at")
+    private LocalDateTime approvedAt;
+
+    @Column(name = "voided_by", length = 120)
+    private String voidedBy;
+
+    @Column(name = "voided_at")
+    private LocalDateTime voidedAt;
+
+    @PrePersist
+    void ensureCreatedAt() {
+        if (createdAt == null) {
+            createdAt = LocalDateTime.now();
+        }
+    }
 
     public enum JobStatus {
         QUEUED,

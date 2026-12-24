@@ -3,7 +3,7 @@ package com.cubexO.payroll_system.service.notification;
 import com.cubexO.payroll_system.entity.PayrollNotification;
 import com.cubexO.payroll_system.entity.PayrollNotification.NotificationType;
 import com.cubexO.payroll_system.event.PayrollJobCompletedEvent;
-import com.cubexO.payroll_system.exception.JobNotFoundException;
+import com.cubexO.payroll_system.exception.ResourceNotFoundException;
 import com.cubexO.payroll_system.repository.PayrollNotificationRepository;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -23,7 +23,7 @@ public class PayrollNotificationService {
 
     private final PayrollNotificationRepository notificationRepo;
 
-    @Async("payrollTaskExecutor")
+    @Async("notificationTaskExecutor")
     @EventListener
     public void onJobCompleted(PayrollJobCompletedEvent event) {
         NotificationType type = switch (event.status()) {
@@ -61,7 +61,7 @@ public class PayrollNotificationService {
     @Transactional
     public PayrollNotification markAsRead(UUID notificationId) {
         PayrollNotification n = notificationRepo.findById(notificationId)
-                .orElseThrow(() -> new JobNotFoundException("Notification not found: " + notificationId));
+                .orElseThrow(() -> new ResourceNotFoundException("Notification not found: " + notificationId));
         n.setRead(true);
         return notificationRepo.save(n);
     }

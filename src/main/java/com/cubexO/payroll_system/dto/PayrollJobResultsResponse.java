@@ -51,6 +51,7 @@ public record PayrollJobResultsResponse(
     public record RowErrorDto(
             int rowNumber,
             String employeeId,
+            String errorCode,
             String errorMessage,
             String rawRowData
     ) {
@@ -58,6 +59,7 @@ public record PayrollJobResultsResponse(
             return new RowErrorDto(
                     e.getRowNumber(),
                     e.getEmployeeId(),
+                    e.getErrorCode(),
                     e.getErrorMessage(),
                     e.getRawRowData()
             );

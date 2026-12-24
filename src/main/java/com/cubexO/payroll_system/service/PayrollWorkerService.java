@@ -6,6 +6,8 @@ import com.cubexO.payroll_system.entity.PayrollRecord;
 import com.cubexO.payroll_system.entity.PayrollRowError;
 import com.cubexO.payroll_system.event.PayrollJobCompletedEvent;
 import com.cubexO.payroll_system.event.PayrollProgressEvent;
+import com.cubexO.payroll_system.exception.PayrollRowValidationException;
+import com.cubexO.payroll_system.metrics.PayrollMetrics;
 import com.cubexO.payroll_system.repository.PayrollJobRepository;
 import com.cubexO.payroll_system.repository.PayrollRecordRepository;
 import com.cubexO.payroll_system.repository.PayrollRowErrorRepository;
@@ -18,9 +20,14 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.support.TransactionTemplate;
 import org.apache.commons.csv.CSVRecord;
 
+import java.io.FilterInputStream;
 import java.io.IOException;
+import java.io.InputStream;
+import java.io.InputStreamReader;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.LocalDateTime;
 import java.time.YearMonth;
@@ -41,14 +48,20 @@ public class PayrollWorkerService {
     private final TransactionTemplate transactionTemplate;
     private final ApplicationEventPublisher eventPublisher;
     private final PayrollCalculating payrollCalculating;
+    private final PayrollMetrics payrollMetrics;
 
     @Async("payrollTaskExecutor")
     public void processPayrollFile(UUID jobId, Path filePath, YearMonth payrollMonth) {
+        processPayrollFileInternal(jobId, filePath, payrollMonth);
+    }
+
+    void processPayrollFileInternal(UUID jobId, Path filePath, YearMonth payrollMonth) {
+        long startNanos = System.nanoTime();
 
         PayrollJob job = jobRepository.findById(jobId).orElseThrow();
         job.setJobStatus(PayrollJob.JobStatus.PROCESSING);
         job.setStartedAt(LocalDateTime.now());
-        job = jobRepository.save(job); // reassign the job so it gets the updated version version
+        job = jobRepository.save(job); // reassign the job so it gets the updated version
 
         int rowNumber = 0;
         int success = 0;
@@ -59,11 +72,14 @@ public class PayrollWorkerService {
         List<RowCandidate> candidateBatch = new ArrayList<>(BATCH_SIZE);
         List<PayrollRowError> errorBatch = new ArrayList<>();
 
-        try (PayrollCsvReader csvReader = new PayrollCsvReader(filePath)) {
-            csvReader.validateHeaders(payrollMonth !=null);
+        try (CountingInputStream countingStream = new CountingInputStream(Files.newInputStream(filePath));
+             PayrollCsvReader csvReader = new PayrollCsvReader(new InputStreamReader(countingStream, StandardCharsets.UTF_8))) {
 
-            int totalRows = countRows(filePath, payrollMonth);
-            job.setTotalRows(totalRows);
+            csvReader.validateHeaders(payrollMonth != null);
+
+            // O(1) filesystem stat + single-pass byte tracking avoids parsing the CSV twice
+            job.setTotalBytes(Files.size(filePath));
+            job.setProcessedBytes(0L);
             job = jobRepository.save(job);
 
             eventPublisher.publishEvent(new PayrollProgressEvent(jobId, PayrollJobResponse.forStatus(job)));
@@ -81,17 +97,23 @@ public class PayrollWorkerService {
                     String duplicateKey = record.getEmployeeId() + "|" + record.getPayrollMonth();
 
                     if (!seenInFile.add(duplicateKey)) {
-                        throw new IllegalStateException("Duplicate employee " + record.getEmployeeId() + " in " + record.getPayrollMonth());
+                        throw new PayrollRowValidationException(
+                                "DUPLICATE_IN_FILE",
+                                "Duplicate employee " + record.getEmployeeId() + " in " + record.getPayrollMonth());
                     }
                     candidateBatch.add(new RowCandidate(rowNumber, displayRow, record));
 
                 } catch (Exception rowException) {
                     failed++;
+                    String errorCode = (rowException instanceof PayrollRowValidationException validationEx)
+                            ? validationEx.getErrorCode()
+                            : "MALFORMED_ROW";
                     errorBatch.add(
                             buildRowError(
                                     jobId,
                                     rowNumber,
                                     extractEmployeeIdSafely(csvRecord, csvReader),
+                                    errorCode,
                                     displayRow,
                                     rowException.getMessage()
                             ));
@@ -100,7 +122,7 @@ public class PayrollWorkerService {
                     int[] count = flushBatch(jobId, candidateBatch, errorBatch);
                     success += count[0];
                     failed += count[1];
-                    job = updateProgress(job, rowNumber, success, failed);
+                    job = updateProgress(job, rowNumber, success, failed, countingStream.getBytesRead());
                 }
             }
             if (!candidateBatch.isEmpty() || !errorBatch.isEmpty()) {
@@ -108,15 +130,20 @@ public class PayrollWorkerService {
                 success += counts[0];
                 failed += counts[1];
             }
-            job = finalizeJob(job, rowNumber, success, failed);
+            job = finalizeJob(job, rowNumber, success, failed, startNanos);
         } catch (Exception fatalEx) {
             log.error("Fatal error processing jobId={}", jobId, fatalEx);
+            final int recordedSuccess = success;
+            final int recordedFailed = failed;
 
             jobRepository.findById(jobId).ifPresent(freshJob -> {
                 freshJob.setJobStatus(PayrollJob.JobStatus.FAILED);
                 freshJob.setErrorSummary(truncate("Fatal file error: " + fatalEx.getMessage(), 1000));
                 freshJob.setCompletedAt(LocalDateTime.now());
                 PayrollJob savedFatal = jobRepository.save(freshJob);
+                payrollMetrics.recordRowProcessed("success", recordedSuccess);
+                payrollMetrics.recordRowProcessed("failed", recordedFailed);
+                payrollMetrics.recordJobDuration(savedFatal.getJobStatus().name(), System.nanoTime() - startNanos);
                 eventPublisher.publishEvent(new PayrollProgressEvent(
                         savedFatal.getJobId(), PayrollJobResponse.forStatus(savedFatal)));
                 eventPublisher.publishEvent(new PayrollJobCompletedEvent(
@@ -131,11 +158,18 @@ public class PayrollWorkerService {
         }
     }
 
-    private PayrollRowError buildRowError(UUID jobId, int rowNumber, String empId, String employeeRecordLine, String message) {
+    private PayrollRowError buildRowError(
+            UUID jobId,
+            int rowNumber,
+            String empId,
+            String errorCode,
+            String employeeRecordLine,
+            String message) {
         return PayrollRowError.builder()
                 .jobId(jobId)
                 .rowNumber(rowNumber)
                 .employeeId(empId == null ? null : truncate(empId, 64))
+                .errorCode(truncate(errorCode, 50))
                 .rawRowData(truncate(employeeRecordLine, 2000))
                 .errorMessage(truncate(message, 500))
                 .build();
@@ -182,6 +216,7 @@ public class PayrollWorkerService {
                         if (alreadyInDb.contains(record.getEmployeeId())) {
                             batchFailed++;
                             errorBatch.add(buildRowError(jobId, candidate.rowNumber(), record.getEmployeeId(),
+                                    "DUPLICATE_IN_MONTH",
                                     candidate.rawLine(),
                                     "Duplicate payroll record for employee " + record.getEmployeeId() + " in " + month));
                         } else {
@@ -204,7 +239,9 @@ public class PayrollWorkerService {
                             } catch (DataIntegrityViolationException rowEx) {
                                 batchFailed++;
                                 errorBatch.add(buildRowError(jobId, candidate.rowNumber(),
-                                        candidate.record().getEmployeeId(), candidate.rawLine(),
+                                        candidate.record().getEmployeeId(),
+                                        "DB_CONSTRAINT_VIOLATION",
+                                        candidate.rawLine(),
                                         "Duplicate or constraint violation: " + rowEx.getMostSpecificCause().getMessage()));
                             }
                         }
@@ -248,15 +285,15 @@ public class PayrollWorkerService {
         String employeeName = csvReader.getValue(row, "name");
 
         if (employeeId.isBlank()) {
-            throw new IllegalArgumentException("employee_id is required.");
+            throw new PayrollRowValidationException("MISSING_REQUIRED_FIELD", "employee_id is required.");
         }
 
         if (employeeName.isBlank()) {
-            throw new IllegalArgumentException("name is required.");
+            throw new PayrollRowValidationException("MISSING_REQUIRED_FIELD", "name is required.");
         }
 
         if (employeeId.length() > 64 || employeeName.length() > 150) {
-            throw new IllegalArgumentException("employee_id max 64 chars and name max 150 chars.");
+            throw new PayrollRowValidationException("FIELD_LENGTH_EXCEEDED", "employee_id max 64 chars and name max 150 chars.");
         }
 
         YearMonth effectiveMonth = requestPayrollMonth;
@@ -270,13 +307,15 @@ public class PayrollWorkerService {
                 try {
                     csvMonth = YearMonth.parse(csvMonthValue);
                 } catch (DateTimeParseException exception) {
-                    throw new IllegalArgumentException(
+                    throw new PayrollRowValidationException(
+                            "INVALID_MONTH",
                             "payroll_month must use YYYY-MM format."
                     );
                 }
 
                 if (requestPayrollMonth != null && !requestPayrollMonth.equals(csvMonth)) {
-                    throw new IllegalArgumentException(
+                    throw new PayrollRowValidationException(
+                            "MONTH_MISMATCH",
                             "CSV payroll_month does not match the job month."
                     );
                 }
@@ -285,7 +324,7 @@ public class PayrollWorkerService {
         }
 
         if (effectiveMonth == null) {
-            throw new IllegalArgumentException("payroll_month is required.");
+            throw new PayrollRowValidationException("MISSING_REQUIRED_FIELD", "payroll_month is required.");
         }
 
         BigDecimal monthlySalary = parseDecimal(
@@ -310,7 +349,7 @@ public class PayrollWorkerService {
         BigDecimal netSalary = payrollCalculating.calculateNetSalary(monthlySalary, workingDays, presentDays, bonus);
 
         if (netSalary.compareTo(new BigDecimal("10000000000")) >= 0) {
-            throw new IllegalArgumentException("net_salary exceeds allowed limit.");
+            throw new PayrollRowValidationException("LIMIT_EXCEEDED", "net_salary exceeds allowed limit.");
         }
 
         return PayrollRecord.builder()
@@ -338,20 +377,22 @@ public class PayrollWorkerService {
         }
     }
 
-    private PayrollJob updateProgress(PayrollJob job, int processed, int success, int failed) {
+    private PayrollJob updateProgress(PayrollJob job, int processed, int success, int failed, long bytesRead) {
         job.setProcessedRows(processed);
         job.setSuccessCount(success);
         job.setFailedCount(failed);
+        job.setProcessedBytes(bytesRead);
         PayrollJob saved = jobRepository.save(job);
         eventPublisher.publishEvent(new PayrollProgressEvent(saved.getJobId(), PayrollJobResponse.forStatus(saved)));
         return saved;
     }
 
-    private PayrollJob finalizeJob(PayrollJob job, int totalRows, int success, int failed) {
+    private PayrollJob finalizeJob(PayrollJob job, int totalRows, int success, int failed, long startNanos) {
         job.setTotalRows(totalRows);
         job.setProcessedRows(totalRows);
         job.setSuccessCount(success);
         job.setFailedCount(failed);
+        job.setProcessedBytes(job.getTotalBytes());
         job.setCompletedAt(LocalDateTime.now());
 
         if (totalRows == 0) {
@@ -369,6 +410,9 @@ public class PayrollWorkerService {
         }
 
         PayrollJob saved = jobRepository.save(job);
+        payrollMetrics.recordRowProcessed("success", success);
+        payrollMetrics.recordRowProcessed("failed", failed);
+        payrollMetrics.recordJobDuration(saved.getJobStatus().name(), System.nanoTime() - startNanos);
         eventPublisher.publishEvent(new PayrollProgressEvent(saved.getJobId(), PayrollJobResponse.forStatus(saved)));
         eventPublisher.publishEvent(new PayrollJobCompletedEvent(
                 saved.getJobId(),
@@ -389,19 +433,19 @@ public class PayrollWorkerService {
     private void validateValues(BigDecimal monthlySalary, BigDecimal bonus,
                             BigDecimal workingDays, BigDecimal presentDays) {
         if (isNegative(monthlySalary)) {
-            throw new IllegalArgumentException("monthly_salary cannot be negative");
+            throw new PayrollRowValidationException("NEGATIVE_AMOUNT", "monthly_salary cannot be negative");
         }
         if (isNegative(bonus)) {
-            throw new IllegalArgumentException("bonus cannot be negative");
+            throw new PayrollRowValidationException("NEGATIVE_AMOUNT", "bonus cannot be negative");
         }
         if (!isPositive(workingDays)) {
-            throw new IllegalArgumentException("working_days must be greater than zero");
+            throw new PayrollRowValidationException("INVALID_ATTENDANCE_DAYS", "working_days must be greater than zero");
         }
         if (isNegative(presentDays)) {
-            throw new IllegalArgumentException("present_days cannot be negative");
+            throw new PayrollRowValidationException("INVALID_ATTENDANCE_DAYS", "present_days cannot be negative");
         }
         if (presentDays.compareTo(workingDays) > 0) {
-            throw new IllegalArgumentException("present_days cannot exceed working_days");
+            throw new PayrollRowValidationException("INVALID_ATTENDANCE_DAYS", "present_days cannot exceed working_days");
         }
     }
 
@@ -413,23 +457,36 @@ public class PayrollWorkerService {
         return value != null && value.compareTo(BigDecimal.ZERO) > 0;
     }
 
-    private int countRows(Path filePath, YearMonth payrollMonth)
-            throws IOException {
+    private static final class CountingInputStream extends FilterInputStream {
+        private long bytesRead;
 
-        int total = 0;
-
-        try (PayrollCsvReader reader = new PayrollCsvReader(filePath)) {
-            reader.validateHeaders(payrollMonth != null);
-
-            for (CSVRecord row : reader.records()) {
-                if (!reader.isBlankRow(row)) {
-                    total++;
-                }
-            }
+        CountingInputStream(InputStream in) {
+            super(in);
         }
 
-        return total;
+        @Override
+        public int read() throws IOException {
+            int value = super.read();
+            if (value != -1) {
+                bytesRead++;
+            }
+            return value;
+        }
+
+        @Override
+        public int read(byte[] buffer, int off, int len) throws IOException {
+            int count = super.read(buffer, off, len);
+            if (count > 0) {
+                bytesRead += count;
+            }
+            return count;
+        }
+
+        long getBytesRead() {
+            return bytesRead;
+        }
     }
+
     private BigDecimal parseDecimal(String value, String columnName) {
         try {
             if (value.length() > 20 || !value.matches("[+-]?\\d+(\\.\\d{1,2})?")) {
@@ -443,7 +500,7 @@ public class PayrollWorkerService {
             }
             return number;
         } catch (NumberFormatException exception) {
-            throw new IllegalArgumentException(columnName + " must contain a valid number (max 2 decimals).");
+            throw new PayrollRowValidationException("INVALID_NUMBER_FORMAT", columnName + " must contain a valid number (max 2 decimals).");
         }
     }
     private record RowCandidate(int rowNumber, String rawLine, PayrollRecord record) {}

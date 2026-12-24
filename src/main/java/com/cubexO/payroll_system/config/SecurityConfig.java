@@ -1,6 +1,7 @@
 package com.cubexO.payroll_system.config;
 
 import com.cubexO.payroll_system.dto.ApiResponse;
+import com.cubexO.payroll_system.repository.UserAccountRepository;
 import jakarta.servlet.http.HttpServletResponse;
 import lombok.RequiredArgsConstructor;
 import org.springframework.context.annotation.Bean;
@@ -8,9 +9,13 @@ import org.springframework.context.annotation.Configuration;
 import org.springframework.http.HttpMethod;
 import org.springframework.http.MediaType;
 import org.springframework.security.config.Customizer;
+import org.springframework.security.config.annotation.method.configuration.EnableMethodSecurity;
 import org.springframework.security.config.annotation.web.builders.HttpSecurity;
 import org.springframework.security.config.annotation.web.configurers.AbstractHttpConfigurer;
 import org.springframework.security.config.http.SessionCreationPolicy;
+import org.springframework.security.core.userdetails.User;
+import org.springframework.security.core.userdetails.UserDetailsService;
+import org.springframework.security.core.userdetails.UsernameNotFoundException;
 import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.security.web.SecurityFilterChain;
@@ -23,6 +28,7 @@ import tools.jackson.databind.ObjectMapper;
 import java.util.List;
 
 @Configuration
+@EnableMethodSecurity
 @RequiredArgsConstructor
 public class SecurityConfig {
 
@@ -51,7 +57,20 @@ public class SecurityConfig {
                 )
                 .authorizeHttpRequests(auth -> auth
                         .dispatcherTypeMatchers(jakarta.servlet.DispatcherType.ASYNC).permitAll()
-                        .requestMatchers("/", "/v1/auth/**", "/swagger-ui/**", "/swagger-ui.html", "/v3/api-docs/**").permitAll()
+                        .requestMatchers(
+                                "/",
+                                "/v1/auth/register",
+                                "/v1/auth/login",
+                                "/actuator/health",
+                                "/actuator/health/liveness",
+                                "/actuator/health/readiness",
+                                "/actuator/info",
+                                "/swagger-ui/**",
+                                "/swagger-ui.html",
+                                "/v3/api-docs/**"
+                        ).permitAll()
+                        .requestMatchers("/actuator/**").hasRole("HR_ADMIN")
+                        .requestMatchers("/v1/admin/**").hasRole("HR_ADMIN")
                         .requestMatchers(HttpMethod.POST, "/v1/payroll/upload").hasRole("HR_ADMIN")
                         .requestMatchers(HttpMethod.POST, "/v1/payroll/jobs/*/retry").hasRole("HR_ADMIN")
                         .requestMatchers(HttpMethod.POST, "/v1/payroll/jobs/*/approve").hasRole("HR_ADMIN")
@@ -62,6 +81,16 @@ public class SecurityConfig {
                 )
                 .addFilterBefore(jwtFilter, UsernamePasswordAuthenticationFilter.class)
                 .build();
+    }
+
+    @Bean
+    public UserDetailsService userDetailsService(UserAccountRepository userRepo) {
+        return username -> userRepo.findByEmailIgnoreCase(username)
+                .map(account -> User.withUsername(account.getEmail())
+                        .password(account.getPasswordHash())
+                        .roles(account.getRole().name())
+                        .build())
+                .orElseThrow(() -> new UsernameNotFoundException("User not found: " + username));
     }
 
     @Bean

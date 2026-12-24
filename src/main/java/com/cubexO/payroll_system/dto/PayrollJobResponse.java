@@ -27,7 +27,12 @@ public record PayrollJobResponse(
         LocalDateTime completedAt,
         Long durationMs,
         Double rowsPerSecond,
-        PayrollJob.ApprovalStatus approvalStatus
+        PayrollJob.ApprovalStatus approvalStatus,
+        String createdBy,
+        String approvedBy,
+        LocalDateTime approvedAt,
+        String voidedBy,
+        LocalDateTime voidedAt
 ) {
     // Factory 1: POST /v1/payroll/upload
     public static PayrollJobResponse forUpload(PayrollJob job, boolean duplicate) {
@@ -36,18 +41,32 @@ public record PayrollJobResponse(
                 job.getPayrollMonth(),
                 job.getJobStatus(),
                 duplicate,
-                null, null, null, null, null, null, null, null, null, null, null, null, job.getApprovalStatus());
+                null, null, null, null, null, null, null, null, null, null, null, null,
+                job.getApprovalStatus(),
+                job.getCreatedBy(),
+                null, null, null, null);
     }
 
     // Factory 2: GET /v1/payroll/jobs/{job_id}
     public static PayrollJobResponse forStatus(PayrollJob job) {
         int total = job.getTotalRows();
-        double progress = total == 0
-                ? 0.0
-                : BigDecimal.valueOf(job.getProcessedRows())
-                .multiply(BigDecimal.valueOf(100))
-                .divide(BigDecimal.valueOf(total), 2, RoundingMode.HALF_UP)
-                .doubleValue();
+        double progress;
+        if (total > 0) {
+            progress = BigDecimal.valueOf(job.getProcessedRows())
+                    .multiply(BigDecimal.valueOf(100))
+                    .divide(BigDecimal.valueOf(total), 2, RoundingMode.HALF_UP)
+                    .doubleValue();
+        } else if (job.getJobStatus() == PayrollJob.JobStatus.PROCESSING
+                && job.getTotalBytes() != null
+                && job.getTotalBytes() > 0
+                && job.getProcessedBytes() != null) {
+            double rawPct = (job.getProcessedBytes() * 100.0) / job.getTotalBytes();
+            progress = BigDecimal.valueOf(Math.min(99.90, rawPct))
+                    .setScale(2, RoundingMode.HALF_UP)
+                    .doubleValue();
+        } else {
+            progress = 0.0;
+        }
 
         boolean downloadReady = (job.getJobStatus() == PayrollJob.JobStatus.COMPLETED
                 || job.getJobStatus() == PayrollJob.JobStatus.PARTIAL)
@@ -83,7 +102,12 @@ public record PayrollJobResponse(
                 job.getCompletedAt(),
                 durationMs,
                 rowsPerSecond,
-                job.getApprovalStatus()
+                job.getApprovalStatus(),
+                job.getCreatedBy(),
+                job.getApprovedBy(),
+                job.getApprovedAt(),
+                job.getVoidedBy(),
+                job.getVoidedAt()
         );
     }
 }
