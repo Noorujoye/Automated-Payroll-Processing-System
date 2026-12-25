@@ -1,0 +1,23 @@
+{$SITE_ADDRESS::80} {
+    request_body {
+        max_size 160MB
+    }
+
+    handle /v1/* {
+        reverse_proxy payroll-app:8080 {
+            flush_interval -1
+            transport http {
+                read_timeout 1800s
+                response_header_timeout 1800s
+            }
+        }
+    }
+
+    handle /actuator/* {
+        reverse_proxy payroll-app:8080
+    }
+
+    handle {
+        reverse_proxy frontend:80
+    }
+}
