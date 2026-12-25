@@ -1,87 +1,108 @@
-# Automated Payroll Processing Engine
+<div align="center">
+
+# Automated Payroll Processing System
+
+**Fault-tolerant full-stack payroll batch engine built with Java 21, Spring Boot 4, React 19, PostgreSQL 16, Redis 7, Nginx & Docker**
 
 [![Payroll Backend CI](https://github.com/Noorujoye/Automated-Payroll-Processing-System/actions/workflows/ci.yml/badge.svg)](https://github.com/Noorujoye/Automated-Payroll-Processing-System/actions/workflows/ci.yml)
-![Java](https://img.shields.io/badge/Java-21-orange)
-![Spring Boot](https://img.shields.io/badge/Spring%20Boot-4.0.10-brightgreen)
-![PostgreSQL](https://img.shields.io/badge/PostgreSQL-16-blue)
-![Redis](https://img.shields.io/badge/Redis-7-red)
-![Docker](https://img.shields.io/badge/Docker-Ready-2496ED)
+[![Deploy to Azure VM](https://github.com/Noorujoye/Automated-Payroll-Processing-System/actions/workflows/deploy.yml/badge.svg)](https://github.com/Noorujoye/Automated-Payroll-Processing-System/actions/workflows/deploy.yml)
+![Java](https://img.shields.io/badge/Java-21-F89820?style=flat-square&logo=openjdk&logoColor=white)
+![Spring Boot](https://img.shields.io/badge/Spring%20Boot-4.0.10-6DB33F?style=flat-square&logo=springboot&logoColor=white)
+![React](https://img.shields.io/badge/React-19-61DAFB?style=flat-square&logo=react&logoColor=111827)
+![PostgreSQL](https://img.shields.io/badge/PostgreSQL-16-4169E1?style=flat-square&logo=postgresql&logoColor=white)
+![Redis](https://img.shields.io/badge/Redis-7-DC382D?style=flat-square&logo=redis&logoColor=white)
+![Docker](https://img.shields.io/badge/Docker-Compose-2496ED?style=flat-square&logo=docker&logoColor=white)
 
-An asynchronous, fault-tolerant **backend payroll processing engine** built with **Java 21**, **Spring Boot 4**, **PostgreSQL 16**, **Redis 7**, **JWT RBAC**, **Server-Sent Events (SSE)**, **Micrometer/Prometheus**, and **Docker**.
+</div>
 
-This system accepts bulk monthly attendance and compensation CSV uploads (up to 150 MB), validates and calculates employee net payouts in background batches without blocking HTTP threads, isolates faulty rows without failing valid employees, prevents double payouts across retries and re-uploads, enforces two-person maker–checker approval, and streams large result files directly from PostgreSQL without loading tables into JVM memory.
+---
+
+An end-to-end **payroll batch ingestion, validation, Maker–Checker approval, and live telemetry platform**.  
+It accepts monthly employee compensation CSVs (up to `150 MB`), computes SHA-256 digests in a single streaming pass to block duplicate runs, processes records in `250`-row JDBC batches without blocking Tomcat HTTP threads, isolates faulty rows without failing valid employees, streams live progress to the React operations console over Server-Sent Events (SSE), and deploys behind Nginx on a memory-constrained Azure Ubuntu VM.
+
+<br/>
+
+| Engineering Pillar | How It Is Implemented |
+| :--- | :--- |
+| **Throughput & Low RAM** | Single-pass `DigestInputStream` upload hashing, `SEQUENCE` (`allocationSize = 250`) JDBC batch inserts, keyset-cursor CSV exports (`id > lastId`), and bounded container memory for a `1 GiB` VM |
+| **Financial & Data Integrity** | `BigDecimal` calculations, composite DB uniqueness `(employee_id, payroll_month)`, idempotent SHA-256 `file_hash`, and bulk JPQL cleanup on void/cancel |
+| **Governance & Security** | Stateless JWT RBAC (`HR_ADMIN` / `FINANCE_VIEWER`), least-privilege public signup, database-enforced **Maker–Checker** peer approval, and CSV formula-injection escaping |
+| **Live Full-Stack Operations** | React 19 + TypeScript + Tailwind v4 UI served via Nginx reverse proxy (`proxy_buffering off` for SSE), cooperative run cancellation, and Redis cache-aside summaries |
 
 ---
 
 ## Table of Contents
 
-1. [What Problem This Engine Solves](#what-problem-this-engine-solves)
-2. [How the Engine Works (Architecture & State Flows)](#how-the-engine-works-architecture--state-flows)
-3. [Problems I Solved, Research & Key Engineering Learnings](#problems-i-solved-research--key-engineering-learnings)
-4. [Database Schema](#database-schema)
-5. [Project Structure (`com.noorain.payroll`)](#project-structure-comnoorainpayroll)
-6. [Easy Step-by-Step Setup](#easy-step-by-step-setup)
-7. [API Walkthrough (`curl`) & Sample Responses](#api-walkthrough-curl--sample-responses)
-8. [Endpoint & Configuration Reference](#endpoint--configuration-reference)
-9. [Testing, Observability & CI Pipeline](#testing-observability--ci-pipeline)
-10. [Honest Trade-Offs & Future Scaling Roadmap](#honest-trade-offs--future-scaling-roadmap)
+1. [What Problem This System Solves](#what-problem-this-system-solves)
+2. [System Architecture & Job Lifecycle](#system-architecture--job-lifecycle)
+3. [React Operations Console (`frontend/`)](#react-operations-console-frontend)
+4. [Engineering Problems Solved, Research & Key Learnings](#engineering-problems-solved-research--key-learnings)
+5. [Database Schema](#database-schema)
+6. [Project Structure (`com.noorain.payroll` + `frontend`)](#project-structure-comnoorainpayroll--frontend)
+7. [Setup & Cloud Deployment](#setup--cloud-deployment)
+8. [API Walkthrough (`curl`) & Sample Responses](#api-walkthrough-curl--sample-responses)
+9. [Endpoint & Configuration Reference](#endpoint--configuration-reference)
+10. [Testing, Observability & CI/CD](#testing-observability--cicd)
+11. [Trade-Offs & Scaling Roadmap](#trade-offs--scaling-roadmap)
 
 ---
 
-## What Problem This Engine Solves
+## What Problem This System Solves
 
-In real organizations, HR and finance teams export attendance and salary sheets (often tens or hundreds of thousands of rows) and upload them for monthly payroll runs. Building a naive synchronous REST controller for this breaks in production for five reasons:
+HR and finance teams export monthly salary and attendance CSVs (tens or hundreds of thousands of rows) that break naive synchronous CRUD controllers in production:
 
-1. **HTTP Request Timeouts:** Parsing and inserting large CSVs inside an HTTP request blocks Tomcat worker threads and hits gateway timeouts.
-2. **All-or-Nothing Failures:** A single typo (e.g., negative salary or `present_days > working_days`) should not reject 9,999 valid employees; teams need valid payouts saved and bad rows isolated with clear machine-readable error codes.
-3. **Duplicate Payouts:** Network retries, accidental double-clicks, or mid-crash restarts must never pay the same employee twice for the same month.
-4. **Memory Crashes (OOM):** Using `findAll()`, `OFFSET` pagination, or Hibernate derived deletes (`deleteByJobId`) on huge tables pulls hundreds of thousands of entities into JVM RAM.
-5. **Financial Integrity & Security Risks:** Floating-point math (`double`) drifts pennies, self-registration must never let users grant themselves `HR_ADMIN`, and an uploader should not approve their own payroll run.
-
-**What this engine does:** It acts as a resilient ingestion, validation, calculation, audit, and streaming-export pipeline that handles all five failure modes deterministically.
+1. **HTTP Timeouts:** Parsing and inserting large CSVs inline blocks servlet threads and hits proxy/browser timeouts.
+2. **All-or-Nothing Failures:** One invalid employee row (`present_days > working_days` or negative pay) must not reject thousands of valid payouts; valid records should commit while invalid rows get isolated with machine-readable error codes.
+3. **Duplicate Payouts:** Network retries, accidental double uploads, or crash restarts must never pay the same employee twice for the same month.
+4. **Memory Crashes (OOM):** `findAll()`, deep `OFFSET` pagination, or JPA derived deletes (`deleteByJobId`) load huge entity graphs onto JVM heap.
+5. **Governance & Security Risks:** Floating-point math (`double`) loses precision, open `/register` endpoints must never escalate privileges to `HR_ADMIN`, and uploaders must not approve their own payroll runs.
 
 ---
 
-## How the Engine Works (Architecture & State Flows)
+## System Architecture & Job Lifecycle
 
-### System Architecture
+### Full-Stack Request & Data Flow
 
 ```mermaid
 flowchart LR
-    Client["Client (HR_ADMIN / FINANCE_VIEWER)"] -->|"1. POST /v1/payroll/upload (JWT)"| Security["JwtAuthenticationFilter + SecurityConfig"]
-    Security -->|"Role Checked"| Controller["PayrollController"]
+    Browser["Browser (React 19 + Vite SPA)"] -->|"HTTP / SSE (:80)"| Nginx["Nginx Reverse Proxy (160M upload, buffering off)"]
+    Nginx -->|"Static SPA /assets/*"| Static["Compiled React Bundle"]
+    Nginx -->|"/v1/* & /actuator/*"| Security["JwtAuthenticationFilter + SecurityConfig"]
+    Security -->|"RBAC Checked"| Controller["REST Controllers"]
     Controller --> Service["PayrollService (Single-Pass Copy + SHA-256)"]
-    Service -->|"Temp Staging -> Atomic Rename"| Disk["Upload Storage"]
-    Service -->|"2. Save QUEUED Job"| PG[("PostgreSQL 16")]
-    Service -->|"3. Async Dispatch (AbortPolicy -> 503 if full)"| WorkerPool["payrollTaskExecutor (Core 2, Max 4, Queue 50)"]
-    WorkerPool --> Worker["PayrollWorkerService (Single-Pass CSV + 250-Row Batches)"]
+    Service -->|"Atomic Rename"| Disk["Upload Volume"]
+    Service -->|"Save QUEUED Job"| PG[("PostgreSQL 16")]
+    Service -->|"Async Dispatch (AbortPolicy -> 503)"| WorkerPool["payrollTaskExecutor (Core 2, Max 4, Queue 50)"]
+    WorkerPool --> Worker["PayrollWorkerService (250-Row Batches + Cancel Check)"]
     Worker -->|"Batch JDBC Inserts (SEQUENCE, alloc=250)"| PG
     Worker -->|"PayrollProgressEvent"| SSE["PayrollSseService (15s Keepalive)"]
     Worker -->|"PayrollJobCompletedEvent"| NotifyPool["notificationTaskExecutor (Bulkhead)"]
     NotifyPool --> NotifySvc["PayrollNotificationService"]
     NotifySvc --> PG
-    SSE -->|"Live Progress (SSE)"| Client
-    Client -->|"GET /summary"| Cache["PayrollCacheService (Cache-Aside)"]
+    SSE -->|"Live SSE Stream"| Nginx
+    Controller -->|"GET /summary"| Cache["PayrollCacheService (Cache-Aside)"]
     Cache <-->|"1h TTL / Evict on Retry & Void"| Redis[("Redis 7")]
     Cache -.->|"Graceful Fallback if Redis Down"| PG
-    Client -->|"GET /download (StreamingResponseBody)"| Stream["Keyset Cursor CSV Export (id > lastId)"]
+    Controller -->|"GET /download (StreamingResponseBody)"| Stream["Keyset Cursor CSV Export (id > lastId)"]
     Stream --> PG
 ```
 
-### Job Execution & Approval Lifecycle
+### Job Execution, Cancellation & Approval Lifecycle
 
 ```mermaid
 stateDiagram-v2
     [*] --> QUEUED: Upload accepted (202)
     QUEUED --> PROCESSING: Worker picks up job
+    QUEUED --> VOIDED: HR_ADMIN cancels queued run (sets FAILED + VOIDED)
     PROCESSING --> COMPLETED: All rows valid
     PROCESSING --> PARTIAL: Valid + invalid rows isolated
     PROCESSING --> FAILED: 0 valid rows / fatal error / crash recovery
+    PROCESSING --> VOIDED: Cooperative cancel stops next batch (sets FAILED + VOIDED)
     FAILED --> QUEUED: HR_ADMIN retry (afterCommit)
     PARTIAL --> QUEUED: HR_ADMIN retry (skips already saved rows)
 
-    COMPLETED --> APPROVED: Second HR_ADMIN approves (Maker-Checker)
-    PARTIAL --> APPROVED: Second HR_ADMIN approves (Maker-Checker)
+    COMPLETED --> APPROVED: Peer HR_ADMIN approves (Maker-Checker)
+    PARTIAL --> APPROVED: Peer HR_ADMIN approves (Maker-Checker)
     COMPLETED --> VOIDED: HR_ADMIN voids (bulk JPQL delete)
     PARTIAL --> VOIDED: HR_ADMIN voids (bulk JPQL delete)
     FAILED --> VOIDED: HR_ADMIN voids
@@ -89,20 +110,35 @@ stateDiagram-v2
 
 ---
 
-## Problems I Solved, Research & Key Engineering Learnings
+## React Operations Console (`frontend/`)
 
-While researching and hardening this backend from a basic prototype into a production-style engine, I solved the following real backend problems:
+Built with **React 19**, **TypeScript**, **Vite 6**, **Tailwind CSS v4**, and **Lucide icons** without exposing internal database/Redis ports to users:
 
-| Area | Problem Discovered | Solution & What I Learned |
+| Route | View | Key Capabilities |
 | :--- | :--- | :--- |
-| **Hibernate JDBC Batching** | `GenerationType.IDENTITY` forces Hibernate to execute `INSERT` immediately to get auto-increment IDs, silently disabling batch inserts. | Switched `PayrollRecord` and `PayrollRowError` to `GenerationType.SEQUENCE` (`allocationSize = 250`) paired with `hibernate.jdbc.batch_size=250`, `order_inserts=true`, and PostgreSQL `reWriteBatchedInserts=true`. |
-| **Multi-Pass File I/O** | Originally, uploading and processing read the same CSV up to **5 times** (validate + hash + copy on upload, then row-count + process in worker). | Merged upload into **1 streaming pass** (`DigestInputStream` hashes while copying to staging, validates only header + first non-blank row, then atomic `Files.move`), and replaced worker row pre-counting with `CountingInputStream` + `Files.size()` byte progress. |
-| **JPA Bulk Delete OOM** | Spring Data's derived `void deleteByJobId(UUID)` loads every matching entity into heap and executes $N$ individual `DELETE` statements—crashing `/void` on large jobs. | Replaced with `@Modifying(clearAutomatically = true, flushAutomatically = true) @Query("DELETE FROM ...")`, flushing `PayrollJob` state *before* clearing Hibernate's L1 persistence context so managed entities never detach unexpectedly. |
-| **Memory-Safe Streaming** | `OFFSET` pagination degrades linearly on deep pages, and `open-in-view=true` keeps a DB connection checked out during slow client downloads. | Set `spring.jpa.open-in-view=false`, exported CSVs via `StreamingResponseBody` using keyset cursor pagination (`WHERE id > :lastId`), initialized cursor at `Long.MIN_VALUE`, and escaped leading `= + - @ \t \r` characters against CSV formula injection. |
-| **Thread-Pool Hijacking** | `CallerRunsPolicy` made Tomcat HTTP threads run multi-minute CSV jobs synchronously when the pool/queue filled up. | Switched `payrollTaskExecutor` to `AbortPolicy()` returning **HTTP `503`** (`Retry-After: 5`), added compensating cleanup/rollback (`PROPAGATION_REQUIRES_NEW`) so rejected uploads/retries never leave ghost `QUEUED` jobs, and isolated `PayrollNotificationService` onto a separate `notificationTaskExecutor` bulkhead. |
-| **Broken `@PostConstruct` Transactions** | `@Transactional` on `@PostConstruct` runs before Spring wraps the bean in an AOP proxy, silently disabling transactional rollback. | Moved startup recovery into [PayrollStartupRecovery.java](src/main/java/com/noorain/payroll/service/payroll/PayrollStartupRecovery.java) using `@EventListener(ApplicationReadyEvent.class)` and verified proxy wrapping with `AopUtils.isAopProxy(...)`. |
-| **Security & Governance** | Public `/register` previously trusted client-supplied `role`, allowing anyone to register as `HR_ADMIN`. Also, uploaders could approve their own payroll runs. | Removed `role` from [RegisterRequest.java](src/main/java/com/noorain/payroll/dto/auth/RegisterRequest.java) (hardcoded `FINANCE_VIEWER`), added `HR_ADMIN`-only `POST /v1/admin/users`, added [AdminBootstrapRunner.java](src/main/java/com/noorain/payroll/config/AdminBootstrapRunner.java), and enforced Maker–Checker (`createdBy != approvedBy`) with `403` denial. |
-| **Multi-Context Test Bug** | Two `@SpringBootTest` contexts sharing one named H2 DB (`create-drop`) reset sequences while Hibernate's `PooledOptimizer` cached ID blocks—producing negative IDs (`-248`). | Isolated each test Spring `ApplicationContext` with `jdbc:h2:mem:payroll_test_${random.uuid}` in `application-test.properties`. |
+| `/` | Overview Landing | Clean 3-stage pipeline summary and direct launch links |
+| `/login` | Sign In / Viewer Signup | JWT login + self-service `FINANCE_VIEWER` registration |
+| `/jobs` | Payroll Runs | KPI metrics, month & status filters, search, pagination, indeterminate live progress bars |
+| `/jobs/:jobId` | Batch Detail & Live Stream | Real-time SSE progress, throughput (`rows/s`), validation summary, searchable records/errors, Approve / Void / Cancel / Retry actions & CSV exports |
+| `/upload` | Upload Payroll CSV | Drag-and-drop uploader, payroll month picker, downloadable sample CSV |
+| `/notifications` | Notifications | Unread filter, mark single/all read, direct links to target batch runs |
+| `/team` | Team Access | Provision new `HR_ADMIN` / `FINANCE_VIEWER` accounts (admin-gated) |
+
+---
+
+## Engineering Problems Solved, Research & Key Learnings
+
+| Area | Problem Discovered | Solution & Engineering Takeaway |
+| :--- | :--- | :--- |
+| **Hibernate JDBC Batching** | `GenerationType.IDENTITY` executes an immediate `INSERT` per row to fetch auto-increment keys, silently disabling JDBC batching. | Switched `PayrollRecord` & `PayrollRowError` to `GenerationType.SEQUENCE` (`allocationSize = 250`) paired with `hibernate.jdbc.batch_size=250`, `order_inserts=true`, and PostgreSQL `reWriteBatchedInserts=true`. |
+| **Multi-Pass File I/O** | Initial prototype read the same CSV up to **5 times** across upload hashing, validation, row counting, and processing. | Merged upload into **1 streaming pass** (`DigestInputStream` hashes while writing `.staging-{jobId}.csv`, validates headers + first row only, then atomic `Files.move`) and replaced worker pre-counting with `CountingInputStream` + `Files.size()` byte progress. |
+| **JPA Bulk Delete OOM** | Derived `deleteByJobId(UUID)` loads every matching child row into JVM heap before executing $N$ individual `DELETE` statements. | Replaced with `@Modifying(clearAutomatically = true, flushAutomatically = true) @Query("DELETE FROM ...")`, flushing `PayrollJob` updates before clearing the L1 persistence context. |
+| **Cooperative Run Cancellation** | Killing an active worker thread mid-batch risks corrupting DB transactions, while calling `save()` on `PayrollJob` from an HTTP thread causes `@Version` optimistic lock races with the worker. | Combined an in-memory cancellation registry (`workerService.requestCancellation`) checked between batches with a targeted `@Modifying` `markCancelRequested(...)` update, clearing partial rows and suffixing `fileHash` (`_CANCELLED_{jobId}`) so corrected files can be re-uploaded. |
+| **Memory-Safe Streaming** | `OFFSET` queries degrade on deep pages, and `open-in-view=true` pins DB connections across slow HTTP downloads. | Disabled OSIV (`spring.jpa.open-in-view=false`), streamed CSV downloads with `StreamingResponseBody` + keyset cursor (`WHERE id > :lastId` from `Long.MIN_VALUE`), and neutralized leading `= + - @ \t \r` against CSV formula injection. |
+| **Thread-Pool Backpressure** | `CallerRunsPolicy` forces Tomcat HTTP threads to execute heavy CSV batches synchronously when the queue fills. | Configured `AbortPolicy()` returning **HTTP `503`** (`Retry-After: 5`), compensating `PROPAGATION_REQUIRES_NEW` rollback so rejected runs never leave ghost `QUEUED` rows, and isolated notifications onto a separate `notificationTaskExecutor` bulkhead. |
+| **Startup Recovery Proxying** | `@Transactional` on `@PostConstruct` executes before Spring wraps the bean in a transaction proxy. | Moved recovery into [PayrollStartupRecovery.java](src/main/java/com/noorain/payroll/service/payroll/PayrollStartupRecovery.java) on `ApplicationReadyEvent` and verified proxy wrapping with `AopUtils.isAopProxy(...)`. |
+| **RBAC & Maker–Checker** | Open `/register` trusting client roles enables privilege escalation; self-approval breaks dual-control governance. | Locked [RegisterRequest.java](src/main/java/com/noorain/payroll/dto/auth/RegisterRequest.java) to `FINANCE_VIEWER`, added `HR_ADMIN`-only `POST /v1/admin/users`, added [AdminBootstrapRunner.java](src/main/java/com/noorain/payroll/config/AdminBootstrapRunner.java), and enforced `createdBy != approvedBy`. |
+| **1 GiB Cloud RAM & Nginx SSE** | Default Nginx response buffering stalls real-time SSE chunks, and unbounded JVM/Postgres/Redis defaults OOM on a `1 GiB` VM. | Configured [nginx.conf](frontend/nginx.conf) with `client_max_body_size 160M`, `proxy_buffering off`, and `proxy_read_timeout 1800s`; bounded `docker-compose.prod.yml` limits (`220m` Postgres `shared_buffers=64MB`, `64m` Redis `--maxmemory 48mb`, `512m` JVM `-XX:MaxRAMPercentage=70.0`, `64m` Nginx). |
 
 ---
 
@@ -126,6 +162,7 @@ erDiagram
         varchar file_path
         varchar job_status
         varchar approval_status
+        boolean cancel_requested
         int total_rows
         int processed_rows
         int success_count
@@ -170,105 +207,105 @@ erDiagram
     PAYROLL_JOBS ||--o{ PAYROLL_NOTIFICATIONS : "emits completion for"
 ```
 
-- **`payroll_records`** enforces a composite unique constraint `uk_employee_payroll_month (employee_id, payroll_month)` so no employee can be paid twice for the same month across different jobs.
-- **`payroll_jobs`** enforces unique `file_hash` (`SHA-256(fileBytes + month)`) for upload idempotency; voiding appends `_VOIDED_{jobId}` after clearing child rows so corrected files can be re-uploaded cleanly.
+- **`payroll_records`** enforces composite uniqueness `uk_employee_payroll_month (employee_id, payroll_month)` so no employee can be paid twice for the same month across batches.
+- **`payroll_jobs`** enforces unique `file_hash` (`SHA-256(fileBytes + month)`) for upload idempotency; voiding or cancelling appends `_VOIDED_{jobId}` / `_CANCELLED_{jobId}` after deleting child rows so corrected CSVs can be re-uploaded.
 
 ---
 
-## Project Structure (`com.noorain.payroll`)
+## Project Structure (`com.noorain.payroll` + `frontend`)
 
 ```text
 Automated-Payroll-Processing-System
-├── .github/workflows/ci.yml                 # GitHub Actions CI (Test + Testcontainers + Docker)
+├── .github/workflows/
+│   ├── ci.yml                               # Push/PR CI: Maven tests, Testcontainers, Docker build
+│   └── deploy.yml                           # Manual workflow_dispatch SSH deploy to Azure VM
+├── .env.example                             # Template for server-only production secrets
 ├── Dockerfile                               # Multi-stage Java 21 non-root image
-├── docker-compose.yml                       # PostgreSQL 16 + Redis 7 + App stack
-├── pom.xml                                  # Maven build (Spring Boot 4.0.10, Java 21)
+├── docker-compose.yml                       # Local development stack (Postgres, Redis, Spring Boot)
+├── docker-compose.prod.yml                  # 1 GiB-safe full-stack production Compose (private DB/Redis + Nginx :80)
+├── pom.xml                                  # Spring Boot 4.0.10, Java 21
+├── frontend/
+│   ├── Dockerfile                           # Multi-stage Node 22 build -> Nginx 1.27 Alpine
+│   ├── nginx.conf                           # SPA routing, 160M upload limit & SSE reverse proxy
+│   ├── package.json                         # React 19, TypeScript, Vite 6, Tailwind v4, React Router 7
+│   └── src/
+│       ├── components/                      # AppShell, BrandMark, ConfirmModal, MetricTile, StatusBadge, Toast
+│       ├── context/AuthContext.tsx
+│       ├── lib/                             # api.ts, format.ts
+│       └── pages/                           # Landing, Login, JobsList, JobDetail, UploadPayroll, Notifications, TeamAccess
 └── src
     ├── main/java/com/noorain/payroll
     │   ├── PayrollSystemApplication.java
-    │   ├── config/                          # SecurityConfig, AsyncConfig, JwtFilter, Bootstrap, StorageHealth
-    │   ├── controller/
-    │   │   ├── HealthController.java
-    │   │   ├── auth/                        # AuthController, AdminUserController
-    │   │   ├── notification/                # NotificationController
-    │   │   └── payroll/                     # PayrollController
-    │   ├── dto/
-    │   │   ├── ApiResponse.java
-    │   │   ├── auth/                        # RegisterRequest, LoginRequest, CreateUserRequest, AuthUserResponse
-    │   │   └── payroll/                     # PayrollJobResponse, Results, Summary, DownloadRow
+    │   ├── config/                          # SecurityConfig, AsyncConfig, OpenApiConfig, JwtAuthenticationFilter, AdminBootstrapRunner, PayrollStorageHealthIndicator
+    │   ├── controller/                      # HealthController, AuthController, AdminUserController, NotificationController, PayrollController
+    │   ├── dto/                             # ApiResponse + auth & payroll records
     │   ├── entity/                          # PayrollJob, PayrollRecord, PayrollRowError, PayrollNotification, UserAccount
     │   ├── event/                           # PayrollProgressEvent, PayrollJobCompletedEvent
     │   ├── exception/                       # GlobalExceptionHandler + domain exceptions
-    │   ├── metrics/                         # Micrometer PayrollMetrics
-    │   ├── repository/                      # Spring Data JPA repositories + bulk JPQL & keyset queries
-    │   └── service/
-    │       ├── auth/                        # AuthService, JwtService
-    │       ├── cache/                       # PayrollCacheService (Redis cache-aside)
-    │       ├── notification/                # PayrollNotificationService
-    │       └── payroll/                     # PayrollService, PayrollWorkerService, CsvReader, SSE, StartupRecovery, StandardMonthlyPayroll
-    └── test/java/com/noorain/payroll        # 33 unit, MockMvc, security, actuator & Testcontainers tests
+    │   ├── metrics/PayrollMetrics.java      # Custom Micrometer counters & gauges
+    │   ├── repository/                      # JPA repositories, bulk JPQL & keyset cursor queries
+    │   └── service/                         # auth, cache (Redis), notification, payroll worker, SSE, startup recovery
+    └── test/java/com/noorain/payroll        # 12 test suites (35 unit, MockMvc, security, actuator & Testcontainers tests)
 ```
 
 ---
 
-## Easy Step-by-Step Setup
+## Setup & Cloud Deployment
 
-### Option 1: Fastest Setup with Docker Compose *(Recommended)*
+### Option 1: Full-Stack App via Production Docker Compose *(Recommended)*
 
-**Prerequisites:** [Docker Desktop](https://www.docker.com/products/docker-desktop/) installed and running.
+Serves the compiled **React UI + Nginx + Spring Boot API + PostgreSQL 16 + Redis 7** behind `http://localhost` (port `80`):
 
-1. **Clone the repository:**
+1. **Clone and create a local `.env` from the template:**
    ```bash
    git clone https://github.com/Noorujoye/Automated-Payroll-Processing-System.git
    cd Automated-Payroll-Processing-System
+   cp .env.example .env
    ```
-2. **Start PostgreSQL 16, Redis 7, and the Payroll API:**
+2. **Edit `.env`** with random `DB_PASSWORD`, `REDIS_PASSWORD`, a 32+ char `JWT_SECRET`, and `CORS_ALLOWED_ORIGINS=http://localhost`.
+3. **Build and launch:**
    ```bash
-   docker compose up --build -d
+   docker compose -f docker-compose.prod.yml up -d --build
    ```
-3. **Verify everything is healthy:**
-   - Health check: open `http://localhost:8080/actuator/health` → `{"status":"UP"}`
-   - Interactive API docs (Swagger UI): open `http://localhost:8080/swagger-ui.html`
-4. **Stop containers when done:**
-   ```bash
-   docker compose down
-   ```
+4. **Open the app:** `http://localhost` (or `http://localhost/actuator/health` -> `{"status":"UP"}`).
 
 ---
 
-### Option 2: Local Setup Without Docker (Maven + Java 21)
+### Option 2: Local Hot-Reload Development (`Maven` + `Vite`)
 
-**Prerequisites:** Java 21+, PostgreSQL 16 (running on `localhost:5432`), Redis 7 (optional—app degrades gracefully to PostgreSQL if Redis is stopped, though starting Redis enables summary caching).
+Run PostgreSQL & Redis via `docker-compose.yml` (or locally), then run Spring Boot and Vite side-by-side:
 
-1. **Create the PostgreSQL database:**
-   ```sql
-   CREATE DATABASE payroll_system;
-   ```
-2. **Run the application (uses `postgres` / `postgres` by default, or pass env vars):**
-   - **Linux / macOS:**
-     ```bash
-     chmod +x mvnw
-     ./mvnw spring-boot:run
-     ```
-   - **Windows PowerShell:**
-     ```powershell
-     .\mvnw.cmd spring-boot:run
-     ```
+```bash
+# Terminal 1: Start Postgres, Redis & backend (uses local defaults in application.properties)
+docker compose up -d postgres redis
+./mvnw spring-boot:run        # Windows PowerShell: .\mvnw.cmd spring-boot:run
 
-> **Default Bootstrapped Admin (Development Only):**
-> On first startup, `AdminBootstrapRunner` creates one `HR_ADMIN` account if none exists:
-> - **Email:** `admin@payroll.local`
-> - **Password:** `ChangeMeAdmin123!`
->
-> Override `BOOTSTRAP_ADMIN_EMAIL`, `BOOTSTRAP_ADMIN_PASSWORD`, and `JWT_SECRET` via environment variables in production.
+# Terminal 2: Start React dev server (proxies /v1 and /actuator to :8080)
+cd frontend && npm install && npm run dev
+```
+
+- **Frontend UI:** `http://localhost:5173`
+- **Swagger UI:** `http://localhost:8080/swagger-ui.html`
+- **Default local `HR_ADMIN` bootstrap:** `admin@payroll.local` / `ChangeMeAdmin123!`
+
+---
+
+### Option 3: Production Deployment on Azure Ubuntu VM (`1 GiB` RAM)
+
+Designed for zero-cost **Azure for Students** (`Standard_B2ats_v2`, 2 vCPU, 1 GiB RAM, ports `22/80/443`):
+
+1. **Add a 2 GB swapfile** before building so Maven and Vite compilations never hit OOM on 1 GiB RAM, then install Docker Engine + Compose.
+2. **Keep `.env` strictly on the VM** (`chmod 600 .env`) with `openssl rand -hex 32` secrets and `CORS_ALLOWED_ORIGINS=http://<VM_HOST>`.
+3. **Deploy:** `docker compose -f docker-compose.prod.yml up -d --build`.
+4. **One-click redeploy via [deploy.yml](.github/workflows/deploy.yml):** Add repository secrets `AZURE_VM_HOST`, `AZURE_VM_USER`, and `AZURE_SSH_KEY`, then trigger **Actions -> Deploy to Azure VM -> Run workflow**.
 
 ---
 
 ## API Walkthrough (`curl`) & Sample Responses
 
-### 1. Prepare a Sample CSV (`payroll.csv`)
+### 1. Sample CSV (`payroll.csv`)
 
-Required headers (case-insensitive, UTF-8, max 150 MB):
+Required headers (case-insensitive, UTF-8, max `150 MB`):
 
 ```csv
 employee_id,name,monthly_salary,working_days,present_days,bonus,payroll_month
@@ -277,30 +314,27 @@ E102,Priya Sharma,80000,22,22,10000,2026-03
 E103,Bad Record,-500,22,25,0,2026-03
 ```
 
-### 2. Authenticate & Create a Second HR Admin (for Maker–Checker)
+### 2. Authenticate, Upload & Inspect Live Status
 
 ```bash
 # Login as initial HR_ADMIN (Maker)
-TOKEN=$(curl -s -X POST http://localhost:8080/v1/auth/login \
+TOKEN=$(curl -s -X POST http://localhost/v1/auth/login \
   -H "Content-Type: application/json" \
   -d '{"email":"admin@payroll.local","password":"ChangeMeAdmin123!"}' | jq -r '.data.token')
 
-# Create a second HR_ADMIN (Checker)
-CHECKER_TOKEN=$(curl -s -X POST http://localhost:8080/v1/admin/users \
+# Create peer HR_ADMIN (Checker)
+CHECKER_TOKEN=$(curl -s -X POST http://localhost/v1/admin/users \
   -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"email":"checker@payroll.local","fullName":"Finance Lead","password":"StrongPassword123!","role":"HR_ADMIN"}' | jq -r '.data.token')
-```
 
-### 3. Upload CSV & Poll Status
-
-```bash
-JOB_ID=$(curl -s -X POST http://localhost:8080/v1/payroll/upload \
+# Queue CSV upload
+JOB_ID=$(curl -s -X POST http://localhost/v1/payroll/upload \
   -H "Authorization: Bearer $TOKEN" \
   -F "file=@payroll.csv" \
   -F "payroll_month=2026-03" | jq -r '.data.jobId')
 
-curl -s -H "Authorization: Bearer $TOKEN" http://localhost:8080/v1/payroll/jobs/$JOB_ID | jq
+curl -s -H "Authorization: Bearer $TOKEN" http://localhost/v1/payroll/jobs/$JOB_ID | jq
 ```
 
 **Sample `GET /v1/payroll/jobs/{jobId}` Response:**
@@ -323,21 +357,22 @@ curl -s -H "Authorization: Bearer $TOKEN" http://localhost:8080/v1/payroll/jobs/
     "durationMs": 42,
     "rowsPerSecond": 71.43,
     "approvalStatus": "PENDING_APPROVAL",
-    "createdBy": "admin@payroll.local"
+    "createdBy": "admin@payroll.local",
+    "cancelRequested": false
   }
 }
 ```
 
-### 4. Download Results / Errors & Approve or Void
+### 3. Download Exports & Approve (Maker–Checker)
 
 ```bash
-# Stream calculated payouts CSV & structured error report CSV
-curl -H "Authorization: Bearer $TOKEN" -OJ http://localhost:8080/v1/payroll/jobs/$JOB_ID/download
-curl -H "Authorization: Bearer $TOKEN" -OJ http://localhost:8080/v1/payroll/jobs/$JOB_ID/errors/download
+# Stream payout CSV & error report CSV
+curl -H "Authorization: Bearer $TOKEN" -OJ http://localhost/v1/payroll/jobs/$JOB_ID/download
+curl -H "Authorization: Bearer $TOKEN" -OJ http://localhost/v1/payroll/jobs/$JOB_ID/errors/download
 
 # Approve using second HR_ADMIN (self-approval by uploader returns 403 Forbidden)
 curl -X POST -H "Authorization: Bearer $CHECKER_TOKEN" \
-  http://localhost:8080/v1/payroll/jobs/$JOB_ID/approve
+  http://localhost/v1/payroll/jobs/$JOB_ID/approve
 ```
 
 ### Structured Row `error_code` Values
@@ -365,48 +400,53 @@ curl -X POST -H "Authorization: Bearer $CHECKER_TOKEN" \
 | :--- | :--- | :--- |
 | `GET /` | Public | Basic API health message |
 | `POST /v1/auth/register` | Public | Self-register (always assigned `FINANCE_VIEWER`) |
-| `POST /v1/auth/login` | Public | Login with email/password → returns JWT |
-| `POST /v1/admin/users` | `HR_ADMIN` | Onboard new `HR_ADMIN` or `FINANCE_VIEWER` user |
+| `POST /v1/auth/login` | Public | Login with email/password -> returns JWT |
+| `POST /v1/admin/users` | `HR_ADMIN` | Provision new `HR_ADMIN` or `FINANCE_VIEWER` user |
 | `POST /v1/payroll/upload` | `HR_ADMIN` | Upload CSV & queue job (`202`, `200` if duplicate, `503` if queue full) |
-| `GET /v1/payroll/jobs` | `HR_ADMIN`, `FINANCE_VIEWER` | Paginated jobs (`VIA_DTO`) filtered by `payroll_month` / `status` |
+| `GET /v1/payroll/jobs` | `HR_ADMIN`, `FINANCE_VIEWER` | Paginated jobs filtered by `payroll_month` / `status` |
 | `GET /v1/payroll/jobs/{jobId}` | `HR_ADMIN`, `FINANCE_VIEWER` | Live job status, progress, throughput & audit fields |
 | `GET /v1/payroll/jobs/{jobId}/summary` | `HR_ADMIN`, `FINANCE_VIEWER` | Payout totals (`COUNT`, `SUM`, `AVG`) cached in Redis |
-| `GET /v1/payroll/jobs/{jobId}/results` | `HR_ADMIN`, `FINANCE_VIEWER` | Paginated records & errors (`search` by employee ID/name/message) |
+| `GET /v1/payroll/jobs/{jobId}/results` | `HR_ADMIN`, `FINANCE_VIEWER` | Paginated records & errors (`search` by ID/name/message) |
 | `GET /v1/payroll/jobs/{jobId}/download` | `HR_ADMIN`, `FINANCE_VIEWER` | Keyset-streamed calculated payroll CSV |
 | `GET /v1/payroll/jobs/{jobId}/errors/download` | `HR_ADMIN`, `FINANCE_VIEWER` | Keyset-streamed row-error CSV with `error_code` |
 | `GET /v1/payroll/jobs/{jobId}/stream` | `HR_ADMIN`, `FINANCE_VIEWER` | Real-time SSE progress stream (`15s` heartbeats) |
+| `POST /v1/payroll/jobs/{jobId}/cancel` | `HR_ADMIN` | Cooperatively cancel a `QUEUED` or `PROCESSING` run and clear partial rows |
 | `POST /v1/payroll/jobs/{jobId}/retry` | `HR_ADMIN` | Safe idempotent retry for `FAILED` or `PARTIAL` jobs |
 | `POST /v1/payroll/jobs/{jobId}/approve` | `HR_ADMIN` (non-uploader) | Maker–checker approval of finished job |
 | `POST /v1/payroll/jobs/{jobId}/void` | `HR_ADMIN` | Void unapproved job, clear rows in bulk, evict cache |
 | `GET /v1/notifications`, `/unread-count`, `POST /{id}/read`, `/read-all` | `HR_ADMIN`, `FINANCE_VIEWER` | In-app job completion notifications |
-| `GET /actuator/health`, `/liveness`, `/readiness`, `/info` | Public | Container probes (component details visible to authorized admins only) |
+| `GET /actuator/health`, `/liveness`, `/readiness`, `/info` | Public | Container probes (component details visible to admins only) |
 | `GET /actuator/metrics/**`, `/actuator/prometheus` | `HR_ADMIN` | Micrometer metrics & Prometheus scrape endpoint |
 
 ### Environment Variables
 
-| Variable | Default | Purpose |
+| Variable | Default / Required | Purpose |
 | :--- | :--- | :--- |
-| `DB_URL` | `jdbc:postgresql://localhost:5432/payroll_system?reWriteBatchedInserts=true` | PostgreSQL JDBC URL |
-| `DB_USERNAME` / `DB_PASSWORD` | `postgres` / `postgres` | PostgreSQL credentials |
-| `REDIS_HOST` / `REDIS_PORT` | `localhost` / `6379` | Redis connection settings |
-| `JWT_SECRET` | Local dev fallback | HS256 signing key (32+ chars; **override in production**) |
+| `DB_URL` / `DB_USERNAME` / `DB_PASSWORD` | `postgres` (`required` in prod) | PostgreSQL connection settings |
+| `REDIS_HOST` / `REDIS_PORT` / `REDIS_PASSWORD` | `localhost` / `6379` (`required` in prod) | Redis cache connection & auth |
+| `JWT_SECRET` | Local dev fallback (`required` in prod) | HS256 signing secret (32+ chars) |
+| `CORS_ALLOWED_ORIGINS` | `http://localhost:5173,http://localhost:3000` | Comma-separated allowed browser origins |
 | `UPLOAD_DIR` | `uploads/payroll` | Storage path for uploaded CSV files |
-| `PAYROLL_EXECUTOR_CORE` / `MAX` / `QUEUE` | `2` / `4` / `50` | Worker thread pool & queue limits |
+| `PAYROLL_EXECUTOR_CORE` / `MAX` / `QUEUE` | `2` / `4` / `50` | Async worker pool & queue capacity |
 | `ENFORCE_MAKER_CHECKER` | `true` | Require approver to differ from uploader |
-| `BOOTSTRAP_ADMIN_ENABLED` | `true` | Seed initial `HR_ADMIN` on empty DB |
+| `BOOTSTRAP_ADMIN_ENABLED` / `EMAIL` / `NAME` / `PASSWORD` | `true` / `admin@payroll.local` | Initial `HR_ADMIN` seed on empty DB |
 
 ---
 
-## Testing, Observability & CI Pipeline
+## Testing, Observability & CI/CD
 
-### Run the Test Suite
+### Run the Test Suite & Frontend Build
 
 ```bash
+# Backend unit, MockMvc & Testcontainers tests (35 tests)
 ./mvnw clean test
+
+# Frontend TypeScript check & production build
+cd frontend && npm ci && npm run build
 ```
 
-- **32 Active Unit & MockMvc Integration Tests (H2 PostgreSQL Mode):** Verify RBAC privilege-escalation prevention, bootstrap idempotency, single-pass stream reads, Hibernate `Statistics` `0`-entity-delete bulk JPQL verification, 260-row multi-batch flushing, crash-retry idempotency, `503` queue backpressure, startup recovery, maker–checker audit trails, and Actuator/Prometheus metrics.
-- **Testcontainers Integration Test ([PostgresAndRedisTestcontainersTest.java](src/test/java/com/noorain/payroll/integration/PostgresAndRedisTestcontainersTest.java)):** Exercises 260-row ingestion, Redis summary caching, Actuator `db` + `redis` health, and void cache eviction against real `postgres:16-alpine` and `redis:7-alpine` containers. Runs automatically when Docker is available (including CI) and skips cleanly when Docker is absent (`disabledWithoutDocker = true`).
+- **34 Unit & MockMvc Integration Tests (H2 PostgreSQL Mode):** Verify RBAC privilege-escalation prevention, bootstrap idempotency, single-pass upload hashing, cooperative run cancellation, Hibernate `Statistics` `0`-entity-delete bulk JPQL verification, 260-row batch flushing, retry idempotency, `503` backpressure, startup recovery, maker–checker audit trails, and Actuator/Prometheus metrics.
+- **Testcontainers Integration Test ([PostgresAndRedisTestcontainersTest.java](src/test/java/com/noorain/payroll/integration/PostgresAndRedisTestcontainersTest.java)):** Exercises 260-row ingestion, Redis summary caching, Actuator `db` + `redis` health, and void cache eviction against real `postgres:16-alpine` and `redis:7-alpine` containers (`disabledWithoutDocker = true`).
 
 ### Observability Metrics Exposed
 - `payroll.jobs.uploaded` (`outcome=accepted|duplicate|rejected_queue_full|invalid`)
@@ -415,20 +455,18 @@ curl -X POST -H "Authorization: Bearer $CHECKER_TOKEN" \
 - `payroll.jobs.approved` / `payroll.jobs.voided`
 - `payroll.executor.active.threads` & `payroll.executor.queue.size`
 
-### Automated GitHub Actions CI ([ci.yml](.github/workflows/ci.yml))
-On every push or Pull Request to `main`, GitHub Actions:
-1. Sets up JDK 21 (Temurin) with Maven dependency caching.
-2. Runs `./mvnw -B clean test` (running both H2 tests and live PostgreSQL 16 + Redis 7 Testcontainers).
-3. Uploads Surefire test reports (`if: always()`), packages the JAR, validates `docker-compose.yml`, and builds the multi-stage Docker image.
+### Automated GitHub Actions Pipelines
+- **[CI (ci.yml)](.github/workflows/ci.yml):** Runs on every push/PR to `main` — JDK 21 setup, `./mvnw -B clean test`, Surefire report upload, JAR packaging, `docker compose config -q`, and production Docker image build.
+- **[Deploy (deploy.yml)](.github/workflows/deploy.yml):** Manual `workflow_dispatch` SSH deployment pulling the target branch on the Azure VM and running `docker compose -f docker-compose.prod.yml up -d --build`.
 
 ---
 
-## Honest Trade-Offs & Future Scaling Roadmap
+## Trade-Offs & Scaling Roadmap
 
-This project intentionally prioritizes a clean, reliable single-node architecture first. Moving it to a multi-instance cloud cluster is the next logical evolution:
+This project intentionally prioritizes a deterministic, low-footprint single-node architecture first. Scaling out across multiple nodes is the natural next step:
 
-1. **Object Storage (S3 / MinIO):** Replace local volume storage (`uploads/payroll`) with S3/MinIO so any worker instance can read CSVs for retries across containers.
-2. **Distributed Broker (RabbitMQ / Kafka):** Replace the in-memory `ThreadPoolTaskExecutor` queue with a durable broker + Dead Letter Queue (DLQ) so queued jobs survive container restarts and scale horizontally.
-3. **Multi-Instance SSE (Redis Pub/Sub):** Broadcast `PayrollProgressEvent` over Redis Pub/Sub instead of a node-local `ConcurrentHashMap` so live progress works behind a load balancer.
-4. **Database Migrations (Flyway):** Replace `spring.jpa.hibernate.ddl-auto=update` with versioned SQL migrations (`V1__init.sql`, etc.) for zero-risk production schema changes.
-5. **Pluggable Tax & Deduction Engine:** Add multiple implementations of `PayrollCalculating` (progressive tax slabs, statutory deductions, contractor rules) and PDF payslip generation.
+1. **Object Storage (S3 / Azure Blob / MinIO):** Replace shared volume storage (`uploads/payroll`) so retries work across horizontal replicas.
+2. **Distributed Broker (RabbitMQ / Kafka):** Replace the in-memory `ThreadPoolTaskExecutor` queue with a durable broker + Dead Letter Queue (DLQ).
+3. **Multi-Instance SSE (Redis Pub/Sub):** Broadcast `PayrollProgressEvent` across nodes instead of a node-local `ConcurrentHashMap`.
+4. **Database Migrations (Flyway):** Replace `hibernate.ddl-auto=update` with versioned SQL migrations (`V1__init.sql`, etc.).
+5. **Pluggable Tax & Deduction Rules:** Add additional `PayrollCalculating` strategies (progressive tax slabs, statutory deductions) and PDF payslip exports.
